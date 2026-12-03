@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,15 +58,18 @@ def _one_line(value: object, what: str) -> str:
     return text
 
 
-def _render_alias_match(prefix: str | None, aliases: list[str]) -> list[str]:
+def _render_alias_match(prefix: str | None, aliases: list[str], excluded: Sequence[str] = ()) -> list[str]:
     """``Host acme-prod-*`` when there is a shared prefix, else every alias on one ``Host`` line.
 
     One line, however long: each ``Host`` line opens a block of its own, so aliases spread over
     several lines would leave all but the last line with an empty block — and without the key.
+    ``excluded`` aliases are left out: negated after the pattern (``!acme-prod-vpn``), or simply
+    not listed.
     """
     if prefix:
-        return [f"Host {prefix}*"]
-    return ["Host " + " ".join(aliases)]
+        return [" ".join([f"Host {prefix}*", *(f"!{alias}" for alias in excluded)])]
+    skip = set(excluded)
+    return ["Host " + " ".join(alias for alias in aliases if alias not in skip)]
 
 
 @dataclass(slots=True)
@@ -128,17 +132,30 @@ class MuxManager:
                 # Inner hosts behind the bastion carry no IdentityFile of their own; add the
                 # environment key for the whole alias pattern. IdentityFile is additive, so
                 # default identities and any agent keys still work.
+                #
+                # A host whose own stanza names a key is left out: it already says which key
+                # it takes, and the environment key would come first. Every key ssh offers
+                # counts toward the server's MaxAuthTries (6 by default) — the agent's keys
+                # come before any file — so one more refused key can end the connection with
+                # "Too many authentication failures" before the host's own key is tried,
+                # while a plain `ssh <alias>` gets in.
                 aliases: list[str] = []
+                own_key: list[str] = []
                 prefix: str | None = None
-                if env_cfg.alias_pattern != "auto":
-                    prefix = _one_line(env_cfg.alias_pattern, f"{env_cfg.name}: alias_pattern").rstrip("*")
-                elif self.inventory is not None:
+                environment = None
+                if self.inventory is not None:
                     with contextlib.suppress(KeyError):
                         environment = self.inventory.environment(env_cfg.id)
-                        aliases = [h.alias for h in environment.hosts]
-                        prefix = environment.alias_prefix or common_prefix(aliases)
+                if environment is not None:
+                    own_key = [h.alias for h in environment.hosts if h.identity_file]
+                if env_cfg.alias_pattern != "auto":
+                    prefix = _one_line(env_cfg.alias_pattern, f"{env_cfg.name}: alias_pattern").rstrip("*")
+                elif environment is not None:
+                    every_alias = [h.alias for h in environment.hosts]
+                    prefix = environment.alias_prefix or common_prefix(every_alias)
+                    aliases = [alias for alias in every_alias if alias not in own_key]
                 if prefix or aliases:
-                    for host_line in _render_alias_match(prefix, aliases):
+                    for host_line in _render_alias_match(prefix, aliases, own_key):
                         lines.append(host_line + "\n")
                     lines.append(f"    IdentityFile {_one_line(env_cfg.key_path, f'{env_cfg.name}: key_path')}\n")
                     # Naming an IdentityFile drops OpenSSH's built-in defaults, which would

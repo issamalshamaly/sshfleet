@@ -105,6 +105,38 @@ def test_every_host_of_a_long_alias_list_gets_the_environment_key(paths, tmp_pat
 
 
 @pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the OpenSSH client to parse the config")
+@pytest.mark.parametrize("names", [["acme-web", "acme-api", "acme-gw"], ["web", "api", "gateway"]], ids=["prefix", "listed"])
+def test_a_host_that_names_its_own_key_is_offered_only_the_keys_its_stanza_names(paths, tmp_path: Path, names):
+    """Every key ssh offers counts toward the server's MaxAuthTries, agent keys first. With five
+    keys in the agent, the environment key ahead of a host's own key was the sixth refusal: the
+    server hung up ("Too many authentication failures") while a plain `ssh <alias>` got in."""
+    from sshfleet.config import Config, EnvironmentCfg
+    from sshfleet.inventory import build_inventory
+
+    web, api, gateway = names
+    own = tmp_path / "own_ed25519"
+    env_file = tmp_path / "mixed"
+    env_file.write_text(
+        f"Host {web}\n    HostName 192.0.2.1\n"
+        f"Host {api}\n    HostName 192.0.2.2\n"
+        f"Host {gateway}\n    HostName 192.0.2.3\n    IdentityFile {own}\n"
+    )
+    key = tmp_path / "k.pem"
+    key.write_text("x")
+    config = Config(environments=[EnvironmentCfg(name="mixed", ssh_config_path=env_file, key_path=key)])
+    path = MuxManager(config, paths, build_inventory(config)).write_ssh_config()
+
+    def identities(alias: str) -> list[str]:
+        # -G only parses and prints the configuration; nothing connects.
+        out = subprocess.run(["ssh", "-G", "-F", str(path), alias], capture_output=True, text=True, check=True).stdout
+        return [line.split(" ", 1)[1] for line in out.splitlines() if line.startswith("identityfile ")]
+
+    assert identities(gateway) == [str(own)]
+    assert str(key) in identities(web)
+    assert str(key) in identities(api)
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the OpenSSH client to parse the config")
 def test_every_environment_file_is_read_whatever_came_before_it(paths, tmp_path: Path):
     """An Include inside a Host block is conditional in OpenSSH: the file is read only for hosts
     matching that block. An environment without a key followed the previous one's key block,

@@ -45,6 +45,11 @@ one is kept beside it.
 
 ### Fixed
 
+* A host whose own SSH config names a key could be refused with "Too many authentication
+  failures" while plain `ssh <alias>` got in. sshfleet offered the environment's key to every
+  host, ahead of the host's own key, and each key offered (your agent's first) counts toward the
+  server's limit of attempts, six by default. A host that names its own `IdentityFile` is now
+  offered the same keys as with plain `ssh`.
 * A registration that was refused, a duplicate name for instance, left the new, empty SSH config
   file it had already created behind in `~/.ssh/config.d`. Nothing is created now until every
   check has passed.

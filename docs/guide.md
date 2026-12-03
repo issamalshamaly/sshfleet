@@ -37,7 +37,9 @@ Then add an environment to it. Two ways:
   it stays yours and works with plain `ssh` too.
 
 Either way, record the identity file the environment uses. Its path is stored and its permissions
-are checked with `stat`; the key itself is never read. **Test** opens the bastion connection and
+are checked with `stat`; the key itself is never read. sshfleet offers it to every host of the
+environment that names no `IdentityFile` of its own; a host that names one is offered just the
+keys it names, plus your agent's, as with plain `ssh`. **Test** opens the bastion connection and
 one host behind it so you know it works before you leave the page.
 
 Plain `ssh <alias>` in a terminal only reads files under `~/.ssh/config.d/` through an `Include`
