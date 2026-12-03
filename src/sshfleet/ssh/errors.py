@@ -34,6 +34,9 @@ class ErrorKind(StrEnum):
     CANCELLED = "cancelled"
     #: Refused before any connection: the operator paused monitoring of this host.
     PAUSED = "paused"
+    #: The network path the host is set to take cannot be used now: the VPN is off, or there is
+    #: no direct route (network.py). sshfleet never falls back to the other path.
+    ROUTE_UNAVAILABLE = "route_unavailable"
     UNKNOWN = "unknown"
 
 
@@ -63,10 +66,13 @@ CELL_CODE: dict[ErrorKind, str] = {
     ErrorKind.CONTAINER_NOT_FOUND: "NOCT",
     ErrorKind.REMOTE_FAILED: "ERR",
     ErrorKind.CANCELLED: "CANC",
+    ErrorKind.ROUTE_UNAVAILABLE: "PATH",
     ErrorKind.UNKNOWN: "ERR",
 }
 
 _PATTERNS: list[tuple[re.Pattern[str], ErrorKind]] = [
+    # First: the dialer's own line comes before whatever ssh adds about the connection it never got.
+    (re.compile(r"^sshfleet: .*; \S+ is set to (go through the VPN|connect directly)", re.M), ErrorKind.ROUTE_UNAVAILABLE),
     (re.compile(r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key verification failed", re.I), ErrorKind.HOSTKEY_MISMATCH),
     (re.compile(r"UNPROTECTED PRIVATE KEY FILE|Identity file .* not accessible|bad permissions", re.I), ErrorKind.KEY_FILE),
     (re.compile(r"Permission denied \(|Too many authentication failures|No supported authentication", re.I), ErrorKind.AUTH_FAILED),
@@ -101,6 +107,7 @@ _SUGGESTIONS: dict[ErrorKind, str] = {
     ErrorKind.DAEMON_DOWN: "ssh -F {cfg} {alias} sudo systemctl status docker",
     ErrorKind.RUNTIME_MISSING: "ssh -F {cfg} {alias} 'command -v docker podman'",
     ErrorKind.CONTAINER_NOT_FOUND: "ssh -F {cfg} {alias} sudo docker ps -a",
+    ErrorKind.ROUTE_UNAVAILABLE: "sshfleet network   # which interfaces sshfleet sees, and each host's path",
 }
 
 

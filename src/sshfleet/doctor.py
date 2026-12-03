@@ -8,6 +8,7 @@ import subprocess
 from dataclasses import dataclass
 from typing import Literal
 
+from . import network
 from . import service as service_module
 from .context import Context
 from .envsetup import check_key
@@ -126,11 +127,34 @@ def run_checks(context: Context) -> list[Check]:
 
     checks.append(host_key_check(context.config.ssh.strict_host_key_checking))
 
+    checks.extend(network_checks(context))
+
     checks.extend(service_checks())
 
     for warning in context.warnings:
         checks.append(Check("startup", "warn", warning))
 
+    return checks
+
+
+def network_checks(context: Context, net: network.Net | None = None) -> list[Check]:
+    """The interfaces each network path would use now, and every reason a chosen path cannot work."""
+    machine = network.interface_status(context.config, net=net)
+    all_routes = network.routes(context.config, context.inventory)
+    counts = network.counts(all_routes)
+    if machine["linux"]:
+        vpn, direct = machine["vpn"], machine["direct"]
+        detail = (
+            f"VPN: {vpn['interface'] or 'off'} ({vpn['setting']}) · direct: "
+            f"{direct['interface'] or 'none'} ({direct['setting']}) · hosts: "
+            + ", ".join(f"{counts[m]} {m}" for m in ("system", "vpn", "direct"))
+            + (" · the rest of this machine bypasses the VPN" if context.config.ssh.vpn_bypass else "")
+        )
+    else:
+        detail = "choosing a network path per host needs Linux; every host goes as the system routes it"
+    checks = [Check("network", "ok", detail)]
+    for level, text, fix in network.problems(context.config, context.inventory, net=net):
+        checks.append(Check("network", level, text, fix))  # type: ignore[arg-type]
     return checks
 
 

@@ -41,6 +41,118 @@ export interface ProjectSettings extends Project {
   /** Environment ids. */
   environments: string[];
   hosts: number;
+  /** The network path its environments inherit; null takes the fleet default. */
+  network: NetworkMode | null;
+}
+
+/** How a host's connection leaves this machine: as the routing table decides, through the VPN,
+ *  or through the physical interface as if the VPN were off. */
+export type NetworkMode = "system" | "vpn" | "direct";
+
+/** What a level with no network path of its own takes, and from where. */
+export interface NetworkInherited {
+  mode: NetworkMode;
+  origin: "environment" | "project" | "default";
+  name: string;
+}
+
+export interface NetworkRoute {
+  alias: string;
+  mode: NetworkMode;
+  /** host, environment, project, default: chosen in sshfleet. bastion: it goes the way its jump
+   *  host goes. ssh_config / match: its SSH config decides, and sshfleet leaves it alone. */
+  origin: "host" | "environment" | "project" | "default" | "bastion" | "ssh_config" | "match";
+  detail: string;
+  pinned: boolean;
+  first_hop: string;
+  own: NetworkMode | null;
+  /** A path set on this host would apply: sshfleet connects to it first. */
+  settable: boolean;
+  description: string;
+}
+
+export interface NetworkSide {
+  /** "auto", or an interface name. */
+  setting: string;
+  /** The interface a connection would use now; null when none can be. */
+  interface: string | null;
+  usable: boolean;
+  problem: string;
+}
+
+export interface NetworkStatus {
+  default: NetworkMode;
+  vpn_interface: string;
+  direct_interface: string;
+  machine: {
+    linux: boolean;
+    vpn: NetworkSide & { available: string[] };
+    direct: NetworkSide & { default_route: string | null };
+    interfaces: string[];
+  };
+  counts: Record<NetworkMode, number>;
+  pinned: number;
+  uses_vpn: boolean;
+  uses_direct: boolean;
+  bypass: BypassStatus;
+}
+
+/** Whether the rest of this machine bypasses a full-tunnel VPN (ssh.vpn_bypass), and whether it can. */
+export interface BypassStatus {
+  enabled: boolean;
+  /** The root helper that changes the routes: installed, or why it cannot be run. */
+  helper: "installed" | "missing" | "outdated" | "unsafe" | "unsupported";
+  helper_problem: string;
+  /** The command that installs the helper. */
+  install: string;
+  vpn: string | null;
+  /** The VPN carries everything this machine sends, right now. */
+  full_tunnel: boolean;
+  catch_all: string[];
+  /** The VPN's own networks, which stay with it either way. */
+  vpn_networks: string[];
+  /** On, and in effect: only the VPN's own networks go through it. */
+  active: boolean;
+  /** Why the watcher could not take the VPN's routes away again, if it could not. */
+  problem: string | null;
+}
+
+/** What turning the bypass on or off would do. */
+export interface BypassImpact {
+  enabled: boolean;
+  /** Whether any route changes now (not when the VPN is off, or already that way). */
+  changes_now: boolean;
+  vpn: string | null;
+  vpn_networks: string[];
+  vpn_hosts: number;
+  /** Open connections closed so they reconnect by the other route. */
+  reconnect: string[];
+  behind: string[];
+  helper: BypassStatus["helper"];
+  helper_problem: string;
+}
+
+/** A network change to look at before it is made. */
+export interface NetworkChange {
+  scope: "default" | "project" | "environment" | "host";
+  target?: string;
+  /** The new path; "" inherits. */
+  network?: string | null;
+  vpn_interface?: string;
+  direct_interface?: string;
+}
+
+export interface NetworkImpact {
+  changes: { alias: string; env: string; from: NetworkMode; to: NetworkMode }[];
+  /** Open connections that will be closed so the next one takes the new path. */
+  reconnect: string[];
+  /** Hosts behind those, whose connections close with them. */
+  behind: string[];
+  /** Tunnels over them; they reopen by themselves. */
+  tunnels: string[];
+  /** Hosts that will be set to a path this machine cannot use now. */
+  unreachable: { alias: string; mode: NetworkMode; why: string }[];
+  sensitive: boolean;
 }
 
 export interface Alert {
@@ -232,6 +344,9 @@ export interface EnvironmentSettings {
   project: string;
   /** Its own pause flag; its project's is on the project. */
   paused: boolean;
+  /** Its own network path; null inherits, as network_inherited says. */
+  network: NetworkMode | null;
+  network_inherited: NetworkInherited;
 }
 
 export interface RefreshSettings {
@@ -251,6 +366,7 @@ export interface Settings {
   last_reload: number;
   last_reload_reason: string;
   warnings: string[];
+  network: NetworkStatus;
 }
 
 export interface HostSettings {
@@ -287,6 +403,11 @@ export interface HostSettings {
   paused: boolean;
   /** What keeps this one out of reach, when something does. */
   paused_by: PausedBy | null;
+  /** Its own network path; null inherits. */
+  network: NetworkMode | null;
+  /** The path its connection takes, and why. */
+  route: NetworkRoute | null;
+  network_inherited: NetworkInherited;
 }
 
 export interface SshConfigCandidate {
@@ -322,6 +443,8 @@ export interface ReloadSummary {
   added?: string[];
   removed?: string[];
   changed?: string[];
+  /** Hosts whose network path changed: their connections were closed so the next one takes it. */
+  reconnected?: string[];
   hosts?: number;
   error?: string;
   /** The history state this reload left the configuration in, and the one before it. */
@@ -488,6 +611,7 @@ export type FleetEvent =
   | { type: "job_done"; job: string; ok: boolean }
   | { type: "inventory"; reason: string; added: string[]; removed: string[]; changed: string[]; hosts: number; at: number }
   | { type: "tunnel"; state: "dropped" | "retrying" | "reopened" | "closed"; name: string; tunnel: Tunnel | null }
+  | { type: "network"; bypass: "reapplied" }
   | { type: "error"; message: string };
 
 export interface RestartPreview {

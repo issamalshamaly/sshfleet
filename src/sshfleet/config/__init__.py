@@ -3,6 +3,7 @@
 from .loader import load, save, to_dict
 from .schema import (
     CONFIG_VERSION,
+    NETWORK_MODES,
     ConcurrencyCfg,
     Config,
     ConfigError,
@@ -23,6 +24,7 @@ from .schema import (
 
 __all__ = [
     "CONFIG_VERSION",
+    "NETWORK_MODES",
     "ConcurrencyCfg",
     "Config",
     "ConfigError",

@@ -1,7 +1,7 @@
 """``sshfleet project …`` — group environments under a project.
 
-A project is a name and nothing else: it carries no behaviour, and an environment works exactly
-the same whether it is filed under one or not.
+A project is a name, a pause switch and a network path its environments inherit (see
+``sshfleet network``); an environment works exactly the same whether it is filed under one or not.
 """
 
 from __future__ import annotations

@@ -72,7 +72,13 @@ export function ReachStatus({ host }: { host: Host }) {
         <Group gap={6} wrap="nowrap">
           <Box w={8} h={8} style={{ borderRadius: 4, background: "var(--mantine-color-red-6)" }} />
           <Text size="sm" c="red.4" fw={600} style={{ whiteSpace: "nowrap" }}>
-            {snapshot.error?.kind === "bastion_down" ? "bastion down" : "unreachable"}
+            {snapshot.error?.kind === "bastion_down"
+              ? "bastion down"
+              : snapshot.error?.kind === "route_unavailable"
+                ? /VPN/.test(snapshot.error.message)
+                  ? "VPN off"
+                  : "no route"
+                : "unreachable"}
           </Text>
         </Group>
       </InfoTip>

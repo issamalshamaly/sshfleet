@@ -31,11 +31,12 @@ import { useEffect, useState } from "react";
 
 import { api } from "../../api/client";
 import type { ConnectionTest, EnvironmentSettings, PausedBy, ProjectSettings, Settings } from "../../api/types";
-import { useInvalidateSettings, usePause } from "../../hooks/useSettings";
+import { useInvalidateSettings, usePause, useSettings } from "../../hooks/useSettings";
 import { envColor } from "../../theme";
 import { EmptyState } from "../common";
 import { ResponsiveDrawer } from "../responsive";
 import { EnvironmentModal, KeyBadge, TestResult } from "./environments";
+import { NetworkSelect, useNetworkConfirm } from "./network";
 
 const COLORS = ["red", "orange", "yellow", "green", "teal", "cyan", "blue", "violet", "grape", "pink", "gray"];
 
@@ -52,17 +53,23 @@ export function ProjectModal({
   const [name, setName] = useState("");
   const [color, setColor] = useState("gray");
   const [description, setDescription] = useState("");
+  const [network, setNetwork] = useState("");
+  const settings = useSettings();
+  const { confirm, checking, modal } = useNetworkConfirm();
 
   useEffect(() => {
     if (!opened) return;
     setName(editing?.name ?? "");
     setColor(editing?.color ?? "gray");
     setDescription(editing?.description ?? "");
+    setNetwork(editing?.network ?? "");
   }, [opened, editing]);
 
+  const networkChanged = !!editing && network !== (editing.network ?? "");
   const save = useMutation({
     mutationFn: () => {
-      const body = { name: name.trim(), color, description: description.trim() };
+      const body: Record<string, unknown> = { name: name.trim(), color, description: description.trim() };
+      if (networkChanged) body.network = network;
       return editing ? api.settings.updateProject(editing.name, body) : api.settings.addProject(body);
     },
     onSuccess: () => {
@@ -83,8 +90,8 @@ export function ProjectModal({
     <Modal opened={opened} onClose={onClose} title={editing ? `Edit ${editing.name}` : "Add a project"} centered>
       <Stack gap="sm">
         <Text size="sm" c="dimmed">
-          Every environment belongs to a project — typically one per system you run. Apart from pausing it, which stops sshfleet
-          connecting to every host in it, it is grouping only: nothing about how a host is reached comes from here.
+          Every environment belongs to a project — typically one per system you run. Pausing it stops sshfleet connecting to every
+          host in it, and its network path is what its environments take unless they choose their own.
         </Text>
         <TextInput label="Name" placeholder="acme" value={name} onChange={(e) => setName(e.currentTarget.value)} data-autofocus />
         <Select
@@ -101,11 +108,26 @@ export function ProjectModal({
           value={description}
           onChange={(e) => setDescription(e.currentTarget.value)}
         />
+        {editing && (
+          <NetworkSelect
+            value={network}
+            onChange={setNetwork}
+            inherited={{ mode: settings.data?.network.default ?? "system", origin: "default", name: "" }}
+            description="How its hosts' connections leave this machine, unless an environment or a host chooses its own."
+          />
+        )}
+        {modal}
         <Group justify="flex-end" mt="xs">
           <Button variant="default" onClick={onClose}>
             Cancel
           </Button>
-          <Button onClick={() => save.mutate()} loading={save.isPending} disabled={!name.trim()}>
+          <Button
+            onClick={() =>
+              void confirm(networkChanged && editing ? { scope: "project", target: editing.name, network } : null, () => save.mutate())
+            }
+            loading={save.isPending || checking}
+            disabled={!name.trim()}
+          >
             {editing ? "Save changes" : "Create project"}
           </Button>
         </Group>
@@ -553,8 +575,8 @@ export default function ProjectsTab({ settings }: { settings: Settings | undefin
       <Group justify="space-between" align="flex-start">
         <Text size="sm" c="dimmed" maw={640}>
           A project is the outermost thing sshfleet knows about — typically one per system you run, with its staging and production
-          inside it. Every environment belongs to exactly one. A project or an environment can be paused as a whole; otherwise it is
-          grouping only: nothing about how a host is reached comes from it.
+          inside it. Every environment belongs to exactly one. A project or an environment can be paused as a whole, and can choose
+          the network path its hosts take (through the VPN, or directly); otherwise it is grouping only.
         </Text>
         <Button leftSection={<IconPlus size={16} />} onClick={() => setModal({ open: true, editing: null })}>
           Add project

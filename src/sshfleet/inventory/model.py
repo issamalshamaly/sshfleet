@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..config.schema import matching_environments, only_environment
+from .sshconfig import ProxyRule
 
 #: How wide a short log tag may be, so merged output lines up.
 LABEL_WIDTH = 8
@@ -54,6 +55,8 @@ class Host:
     user: str | None = None
     port: int | None = None
     proxy_jump: str | None = None
+    #: Its stanza has a ProxyCommand: ssh reaches it however that command does.
+    proxy_command: bool = False
     #: The stanza's first ``IdentityFile`` — a path as written, never opened.
     identity_file: str | None = None
     is_bastion: bool = False
@@ -128,6 +131,8 @@ class Environment:
     ssh_config_path: Path | None = None
     #: Unique across projects, where the name is unique only inside its own. See EnvironmentCfg.id.
     id: str = ""
+    #: ProxyJump/ProxyCommand lines in its files that are not one concrete host's (see ProxyRule).
+    proxy_rules: list[ProxyRule] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.id = self.id or self.name
@@ -157,6 +162,14 @@ class Inventory:
     warnings: list[str] = field(default_factory=list)  # environments whose file could not be read
     #: Projects whose monitoring is stopped: every host of every environment in them.
     paused_projects: set[str] = field(default_factory=set)
+    #: Proxy lines from the user's own ~/.ssh/config, when the generated config reads it too.
+    user_proxy_rules: list[ProxyRule] = field(default_factory=list)
+
+    def proxy_rules(self) -> list[ProxyRule]:
+        """Every ProxyJump/ProxyCommand that is not a concrete host's own, in the order the
+        generated config reads them: environment by environment, then the user's own file."""
+        found = [rule for environment in self.environments for rule in environment.proxy_rules]
+        return [rule for rule in [*found, *self.user_proxy_rules] if rule.has_proxy]
 
     def in_scope(self, env: EnvScope) -> list[Environment]:
         # An empty collection (a project with no environments yet) covers nothing, not everything.

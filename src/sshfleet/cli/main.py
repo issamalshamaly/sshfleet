@@ -20,6 +20,7 @@ from . import (
     logs_cmds,
     misc_cmds,
     mux_cmds,
+    network_cmds,
     project_cmds,
     service_cmds,
     tunnel_cmds,
@@ -43,6 +44,7 @@ app.add_typer(project_cmds.app, name="project")
 app.add_typer(env_cmds.app, name="env")
 app.add_typer(config_cmds.app, name="config")
 app.add_typer(mux_cmds.app, name="mux")
+app.add_typer(network_cmds.app, name="network")
 app.command("fleet")(fleet_cmds.fleet)
 app.command("host")(fleet_cmds.host)
 app.command("containers")(container_cmds.containers)

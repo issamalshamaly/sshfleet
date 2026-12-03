@@ -36,6 +36,7 @@ import { looksLikeProduction } from "../../lib/production";
 import { useIsPhone } from "../../lib/responsive";
 import { envColor } from "../../theme";
 import { InfoTip, ResponsiveModal, ResponsiveSegmented, StickyActions } from "../responsive";
+import { NetworkSelect, useNetworkConfirm } from "./network";
 
 /** The pieces that manage one environment: its add/edit form, the key badge and the
  *  connection-test result. They live with the project panel that hosts them. */
@@ -122,6 +123,8 @@ export function EnvironmentModal({
   // the switch on a new environment, it follows a guess from the name as it is typed.
   const [production, setProduction] = useState(false);
   const [productionTouched, setProductionTouched] = useState(false);
+  const [network, setNetwork] = useState("");
+  const { confirm, checking, modal } = useNetworkConfirm();
 
   const candidates = useQuery({ queryKey: ["settings", "ssh-configs"], queryFn: api.settings.sshConfigs, enabled: opened });
   const keys = useQuery({ queryKey: ["settings", "keys"], queryFn: api.settings.keys, enabled: opened });
@@ -140,6 +143,7 @@ export function EnvironmentModal({
     setProject(editing?.project ?? defaultProject ?? (projects.length === 1 ? projects[0].name : null));
     setProduction(editing?.production ?? false);
     setProductionTouched(!!editing);
+    setNetwork(editing?.network ?? "");
   }, [opened, editing, projects, defaultProject]);
   const isProduction = productionTouched ? production : looksLikeProduction(name.trim());
 
@@ -168,9 +172,17 @@ export function EnvironmentModal({
     if (suggestedKey) setKeyPath((current) => current || suggestedKey);
   }, [preview.data, editing]);
 
+  // What it takes without a path of its own: its project's (the one chosen in the form), else the
+  // fleet default.
+  const chosenProject = projects.find((p) => p.name === project);
+  const inherited = chosenProject?.network
+    ? { mode: chosenProject.network, origin: "project" as const, name: chosenProject.name }
+    : { mode: settings?.network.default ?? ("system" as const), origin: "default" as const, name: "" };
+  const networkChanged = network !== (editing?.network ?? "");
+
   const save = useMutation({
     mutationFn: async () => {
-      const body = {
+      const body: Record<string, unknown> = {
         short: short.trim(),
         color,
         key_path: keyPath.trim(),
@@ -178,6 +190,7 @@ export function EnvironmentModal({
         project,
         production: isProduction,
       };
+      if (networkChanged) body.network = network;
       return editing
         ? api.settings.updateEnvironment(editing.id, { ...body, ssh_config_path: path.trim() })
         : api.settings.addEnvironment({ ...body, name: name.trim(), ssh_config_path: mode === "new" ? "" : path.trim() });
@@ -413,7 +426,7 @@ export function EnvironmentModal({
         {(!defaultProject || editing) && (
           <Select
             label="Project"
-            description="The project this environment belongs to. Grouping only — it changes nothing about how hosts are reached."
+            description="The project this environment belongs to. Its network path is what this environment takes unless it chooses its own."
             leftSection={<IconStack2 size={15} />}
             placeholder="Choose a project"
             data={projects.map((p) => p.name)}
@@ -424,6 +437,14 @@ export function EnvironmentModal({
           />
         )}
 
+        <NetworkSelect
+          value={network}
+          onChange={setNetwork}
+          inherited={inherited}
+          description="How its hosts' connections leave this machine: through the VPN, or directly as if it were off. A host can still choose its own."
+        />
+        {modal}
+
         </Stack>
       </ScrollArea.Autosize>
       <Divider my="sm" />
@@ -431,7 +452,13 @@ export function EnvironmentModal({
         <Button variant="default" onClick={onClose}>
           Cancel
         </Button>
-        <Button onClick={() => save.mutate()} loading={save.isPending} disabled={!ready}>
+        <Button
+          onClick={() =>
+            void confirm(networkChanged && editing ? { scope: "environment", target: editing.id, network } : null, () => save.mutate())
+          }
+          loading={save.isPending || checking}
+          disabled={!ready}
+        >
           {editing ? "Save changes" : "Register environment"}
         </Button>
       </StickyActions>

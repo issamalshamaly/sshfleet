@@ -45,6 +45,7 @@ import { pauseReason } from "../../lib/pause";
 import { useEnv } from "../../state/env";
 import { usePageLimit, useViewState } from "../../state/views";
 import { EmptyState, EnvBadge, SearchInput } from "../common";
+import { NetworkSelect, RouteBadge, RouteNote, useNetworkConfirm } from "./network";
 
 interface FormState {
   env: string;
@@ -67,6 +68,7 @@ interface FormState {
   connectTimeout: string | number; // "" = the fleet-wide budget
   ignored: string[];
   paused: boolean;
+  network: string; // "" inherits its environment's path
 }
 
 const EMPTY: FormState = {
@@ -90,6 +92,7 @@ const EMPTY: FormState = {
   connectTimeout: "",
   ignored: [],
   paused: false,
+  network: "",
 };
 
 // How often a host's health endpoint may be called. Some health endpoints write a block of log
@@ -154,6 +157,7 @@ function HostModal({
             connectTimeout: editing.connect_timeout_s ?? "",
             ignored: editing.ignored_containers ?? [],
             paused: editing.paused,
+            network: editing.network ?? "",
           }
         : { ...EMPTY, env: envIds[0] ?? "" },
     );
@@ -171,10 +175,16 @@ function HostModal({
     const inEnv = hosts.filter((h) => h.env === form.env && h.alias !== editing?.alias);
     const bastionFirst = [...inEnv].sort((a, b) => Number(b.is_bastion) - Number(a.is_bastion) || a.alias.localeCompare(b.alias));
     return [
-      { value: "", label: "Direct connection — no jump host" },
+      { value: "", label: "No jump host — sshfleet connects to it first" },
       ...bastionFirst.map((h) => ({ value: h.alias, label: h.is_bastion ? `${h.alias}  (bastion)` : h.alias })),
     ];
   }, [hosts, form.env, editing]);
+
+  const { confirm, checking, modal } = useNetworkConfirm();
+  // A path of its own only for a host sshfleet connects to first, and only while it stays one.
+  const route = editing?.route ?? null;
+  const canChoosePath = !!editing && !!route?.settable && !form.proxyJump;
+  const networkChanged = canChoosePath && form.network !== (editing?.network ?? "");
 
   const save = useMutation({
     mutationFn: async () => {
@@ -232,6 +242,7 @@ function HostModal({
       }
       if (JSON.stringify(form.ignored) !== JSON.stringify(editing.ignored_containers ?? [])) patch.ignored_containers = form.ignored;
       if (form.paused !== editing.paused) patch.paused = form.paused;
+      if (networkChanged) patch.network = form.network;
       return api.settings.updateHost(editing.alias, patch);
     },
     onSuccess: (result) => {
@@ -327,13 +338,29 @@ function HostModal({
 
         <Select
           label="Connects through"
-          description="The jump host this server sits behind. Choose direct for a server you can reach yourself."
+          description="The jump host this server sits behind. Choose no jump host for a server you can reach yourself."
           data={parents}
           value={form.proxyJump}
           onChange={(value) => set("proxyJump", value ?? "")}
           searchable
           leftSection={<IconArrowRight size={15} />}
         />
+
+        {canChoosePath && editing ? (
+          <NetworkSelect
+            value={form.network}
+            onChange={(value) => set("network", value)}
+            inherited={editing.network_inherited}
+            description="How the connection to this host leaves this machine. Hosts behind it go the same way."
+          />
+        ) : form.proxyJump ? (
+          <Text size="sm" c="dimmed">
+            Network path: it goes the way {form.proxyJump} goes.
+          </Text>
+        ) : route && !route.settable ? (
+          <RouteNote route={route} />
+        ) : null}
+        {modal}
 
         <Autocomplete
           label="Identity file"
@@ -529,7 +556,15 @@ function HostModal({
         <Button variant="default" onClick={onClose}>
           Cancel
         </Button>
-        <Button onClick={() => save.mutate()} loading={save.isPending} disabled={!valid}>
+        <Button
+          onClick={() =>
+            void confirm(networkChanged && editing ? { scope: "host", target: editing.alias, network: form.network } : null, () =>
+              save.mutate(),
+            )
+          }
+          loading={save.isPending || checking}
+          disabled={!valid}
+        >
           {editing ? "Save changes" : "Add host"}
         </Button>
       </StickyActions>
@@ -665,8 +700,9 @@ export default function HostsTab({ settings }: { settings: Settings | undefined 
                   </Field>
                   <Field label="Connects through">
                     <Text span inherit className="mono">
-                      {host.proxy_jump ?? (host.is_bastion ? "bastion, directly" : "directly")}
-                    </Text>
+                      {host.proxy_jump ?? (host.is_bastion ? "bastion, no jump host" : "no jump host")}
+                    </Text>{" "}
+                    <RouteBadge route={host.route} />
                   </Field>
                 </Group>
                 <Text size="xs" c="dimmed" mt={6} style={{ overflowWrap: "anywhere" }}>
@@ -750,18 +786,21 @@ export default function HostsTab({ settings }: { settings: Settings | undefined 
                       </Text>
                     </Table.Td>
                     <Table.Td className="nowrap">
-                      {host.proxy_jump ? (
-                        <Group gap={4} wrap="nowrap">
-                          <IconArrowRight size={13} style={{ opacity: 0.5 }} />
-                          <Text size="sm" className="mono">
-                            {host.proxy_jump}
-                          </Text>
-                        </Group>
-                      ) : (
-                        <Badge size="xs" variant="light" color={host.is_bastion ? "grape" : "gray"}>
-                          {host.is_bastion ? "bastion" : "direct"}
-                        </Badge>
-                      )}
+                      <Group gap={4} wrap="nowrap">
+                        {host.proxy_jump ? (
+                          <>
+                            <IconArrowRight size={13} style={{ opacity: 0.5 }} />
+                            <Text size="sm" className="mono">
+                              {host.proxy_jump}
+                            </Text>
+                          </>
+                        ) : (
+                          <Badge size="xs" variant="light" color={host.is_bastion ? "grape" : "gray"}>
+                            {host.is_bastion ? "bastion" : "no jump"}
+                          </Badge>
+                        )}
+                        <RouteBadge route={host.route} />
+                      </Group>
                     </Table.Td>
                     <Table.Td>
                       <Group gap={6} wrap="nowrap">

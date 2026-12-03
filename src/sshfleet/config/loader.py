@@ -15,8 +15,10 @@ from typing import Any
 import yaml
 
 from ..fsutil import atomic_write
+from ..netpin import INTERFACE_RE
 from . import defaults as D
 from .schema import (
+    NETWORK_MODES,
     ConcurrencyCfg,
     Config,
     ConfigError,
@@ -111,7 +113,24 @@ def _ssh(raw: Any) -> SshCfg:
     if policy not in HOST_KEY_POLICIES:
         raise ConfigError(f"ssh.strict_host_key_checking must be one of {', '.join(HOST_KEY_POLICIES)}, not {ssh.strict_host_key_checking!r}")
     ssh.strict_host_key_checking = policy
+    network = ssh.network.strip().lower()
+    if network not in NETWORK_MODES:
+        raise ConfigError(f"ssh.network must be one of {', '.join(NETWORK_MODES)}, not {ssh.network!r}")
+    ssh.network = network
+    for key in ("vpn_interface", "direct_interface"):
+        setattr(ssh, key, interface_setting(getattr(ssh, key), f"ssh.{key}"))
     return ssh
+
+
+def interface_setting(value: str, where: str) -> str:
+    """``auto``, or the name of a network interface. It goes into the generated ssh config as an
+    argument of the dialer, so nothing but an interface name is taken."""
+    text = str(value).strip() or "auto"
+    if text.lower() == "auto":
+        return "auto"
+    if not INTERFACE_RE.match(text) or text in (".", ".."):
+        raise ConfigError(f"{where} must be auto or a network interface name such as tun0, not {value!r}")
+    return text
 
 
 def load(path: Path) -> Config:

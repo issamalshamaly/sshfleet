@@ -37,6 +37,7 @@ import { Navigate, Route, Routes, useLocation, useNavigate } from "react-router-
 import { api } from "./api/client";
 import type { Alert as FleetAlert } from "./api/types";
 import { EnvBadge } from "./components/common";
+import { VpnIndicator } from "./components/settings/network";
 import { AlertsDrawer } from "./components/AlertsDrawer";
 import { EnvironmentList, NavFooter, ProjectPicker, ViewList } from "./components/shell/Navigation";
 import { MoreSheet, PhoneTabBar, WhereButton, WhereSheet } from "./components/shell/PhoneShell";
@@ -182,6 +183,7 @@ function Shell() {
             <Tooltip label={live.connected ? "live updates connected" : "reconnecting…"}>
               <span className={`live-dot ${live.connected ? "" : "off"}`} />
             </Tooltip>
+            <VpnIndicator />
             {live.progress && (
               <Group gap={6} visibleFrom="sm">
                 <Loader size={12} color="teal" />

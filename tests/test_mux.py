@@ -189,3 +189,67 @@ def test_a_value_with_a_line_break_never_adds_lines_to_the_generated_config(path
     setattr(environment, field, hostile if field == "name" else Path(hostile))
     with pytest.raises(ConfigError, match="line break"):
         MuxManager(config, paths, inventory).render_config()
+
+
+# ------------------------------------------------------------------------------ network paths
+
+
+def _network_fleet(paths, tmp_path: Path, **levels):
+    from sshfleet.config import Config, EnvironmentCfg, HostOverride, ProjectCfg
+    from sshfleet.inventory import build_inventory
+
+    env_file = tmp_path / "acme"
+    env_file.write_text(
+        "Host acme-bastion\n    HostName 203.0.113.10\n"
+        "Host acme-web\n    HostName 10.99.0.5\n    ProxyJump acme-bastion\n"
+        "Host acme-db\n    HostName 198.51.100.7\n"
+        "Host acme-cmd\n    HostName 198.51.100.8\n    ProxyCommand nc %h %p\n"
+    )
+    config = Config(
+        projects=[ProjectCfg(name="acme", network=levels.get("project"))],
+        environments=[EnvironmentCfg(name="prod", ssh_config_path=env_file, project="acme")],
+        hosts={alias: HostOverride(network=mode) for alias, mode in (levels.get("hosts") or {}).items()},
+    )
+    return MuxManager(config, paths, build_inventory(config))
+
+
+def test_nothing_is_written_for_hosts_that_go_as_the_system_routes_them(paths, tmp_path: Path):
+    text = _network_fleet(paths, tmp_path).render_config()
+    assert "ProxyCommand" not in text and "ProxyUseFdpass" not in text
+
+
+def test_pinned_hosts_come_before_the_environment_files_and_only_first_hops_are_pinned(paths, tmp_path: Path):
+    text = _network_fleet(paths, tmp_path, project="direct", hosts={"acme-db": "vpn"}).render_config()
+    host_lines = [line for line in text.splitlines() if line.startswith("Host ")]
+    assert host_lines == ["Host *", "Host acme-bastion", "Host acme-db"]  # not acme-web (jumped), not acme-cmd (its own)
+    assert text.index("Host acme-bastion") < text.index("Include ")  # the first value wins in ssh_config
+    assert "--mode direct" in text and "--mode vpn" in text
+    assert text.count("ProxyUseFdpass yes") == 2
+
+
+def test_the_dialer_command_is_quoted_and_its_percent_signs_doubled(paths, tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("sys.executable", "/opt/my tools/100%/python")
+    mux = _network_fleet(paths, tmp_path, project="vpn")
+    mux.config.ssh.vpn_interface = "tun0"
+    line = next(line for line in mux.render_config().splitlines() if "ProxyCommand" in line)
+    assert line.strip() == (
+        "ProxyCommand '/opt/my tools/100%%/python' -I -m sshfleet.netpin --mode vpn --interface tun0 "
+        "--timeout 8 --alias acme-bastion -- '%h' %p"
+    )
+
+
+@pytest.mark.skipif(shutil.which("ssh") is None, reason="needs the OpenSSH client to parse the config")
+def test_ssh_resolves_the_dialer_for_pinned_hosts_and_keeps_every_other_proxy(paths, tmp_path: Path):
+    mux = _network_fleet(paths, tmp_path, project="direct")
+    path = mux.write_ssh_config()
+
+    def resolved(alias: str) -> dict[str, str]:
+        out = subprocess.run(["ssh", "-G", "-F", str(path), alias], capture_output=True, text=True, check=True).stdout
+        return {k: v for k, _, v in (line.partition(" ") for line in out.splitlines()) if k.startswith("proxy")}
+
+    bastion = resolved("acme-bastion")
+    assert "sshfleet.netpin --mode direct" in bastion["proxycommand"] and bastion["proxyusefdpass"] == "yes"
+    assert bastion["proxycommand"].endswith("--alias acme-bastion -- '%h' %p")  # ssh fills these in when it connects
+    assert resolved("acme-web").get("proxyjump") == "acme-bastion"
+    assert "proxycommand" not in resolved("acme-web")
+    assert resolved("acme-cmd")["proxycommand"] == "nc %h %p"

@@ -597,3 +597,68 @@ def test_a_bare_yes_for_host_keys_is_the_word_ssh_expects(tmp_path: Path):
 
     paths = Paths.detect(tmp_path / "home").ensure()
     assert "    StrictHostKeyChecking yes\n" in MuxManager(config, paths, None).render_config()
+
+
+# ------------------------------------------------------------------------------ network paths
+
+
+def test_network_paths_round_trip_at_every_level(tmp_path: Path):
+    from sshfleet.config import ProjectCfg
+
+    path = tmp_path / "config.yaml"
+    config = Config(
+        projects=[ProjectCfg(name="acme", network="direct")],
+        environments=[EnvironmentCfg(name="prod", ssh_config_path=tmp_path / "prod", project="acme", network="vpn")],
+        hosts={"web-1": HostOverride(network="system")},
+    )
+    config.ssh.network = "vpn"
+    config.ssh.vpn_interface = "tun0"
+    config_loader.save(config, path)
+
+    loaded = config_loader.load(path)
+    assert loaded.ssh.network == "vpn" and loaded.ssh.vpn_interface == "tun0" and loaded.ssh.direct_interface == "auto"
+    assert loaded.project("acme").network == "direct"
+    assert loaded.environment("prod").network == "vpn"
+    assert loaded.hosts["web-1"].network == "system"
+
+
+def test_an_inherited_network_path_is_not_written_back(tmp_path: Path):
+    """Absent means inherit, so a file that never chose a path stays as it was."""
+    from sshfleet.config import ProjectCfg
+
+    path = tmp_path / "config.yaml"
+    config = Config(
+        projects=[ProjectCfg(name="acme")],
+        environments=[EnvironmentCfg(name="prod", ssh_config_path=tmp_path / "prod", project="acme")],
+        hosts={"web-1": HostOverride(label="web")},
+    )
+    config_loader.save(config, path)
+    raw = yaml.safe_load(path.read_text())
+    assert "network" not in raw["projects"][0]
+    assert "network" not in raw["environments"][0]
+    assert "network" not in raw["hosts"]["web-1"]
+    assert raw["ssh"]["network"] == "system"  # the fleet default is always written, like its siblings
+
+
+@pytest.mark.parametrize(
+    "text, where",
+    [
+        ("ssh: {network: tunnel}\n", "ssh.network"),
+        ("projects: [{name: acme, network: fast}]\n", "project 'acme'"),
+        ("environments: [{name: prod, ssh_config_path: /x, network: maybe}]\n", "environment 'prod'"),
+        ("hosts: {web-1: {network: true}}\n", "hosts.web-1"),
+        ("ssh: {vpn_interface: 'tun0; rm -rf ~'}\n", "ssh.vpn_interface"),
+        ("ssh: {direct_interface: ../../etc}\n", "ssh.direct_interface"),
+        ("ssh: {direct_interface: averyveryverylongname}\n", "ssh.direct_interface"),
+    ],
+)
+def test_a_network_value_that_is_not_one_is_refused(text: str, where: str):
+    with pytest.raises(ConfigError) as caught:
+        config_loader.parse_text(text)
+    assert where in str(caught.value)
+
+
+def test_network_words_are_read_case_blind_and_auto_is_the_default_interface():
+    config = config_loader.parse_text("ssh: {network: VPN, vpn_interface: AUTO, direct_interface: ''}\n")
+    assert config.ssh.network == "vpn"
+    assert config.ssh.vpn_interface == "auto" and config.ssh.direct_interface == "auto"

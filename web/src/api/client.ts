@@ -5,6 +5,7 @@ import type {
   AppConfig,
   AuditPage,
   Bundle,
+  BypassImpact,
   ConnectionTest,
   EnvironmentPreview,
   Fleet,
@@ -15,6 +16,9 @@ import type {
   ImportDryRun,
   ImportOptions,
   ImportResult,
+  NetworkChange,
+  NetworkImpact,
+  NetworkStatus,
   ProjectSettings,
   KeyInfo,
   QuickAction,
@@ -297,6 +301,21 @@ export const api = {
       }),
     removeTunnel: (name: string) =>
       request<{ ok: boolean }>(`/api/settings/tunnels/${encodeURIComponent(name)}`, { method: "DELETE" }),
+    network: () => request<NetworkStatus>("/api/settings/network"),
+    setNetwork: (body: { default?: string; vpn_interface?: string; direct_interface?: string }) =>
+      request<{ ok: boolean; network: NetworkStatus; reload: ReloadSummary }>("/api/settings/network", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      }),
+    networkImpact: (change: NetworkChange) =>
+      request<NetworkImpact>("/api/settings/network/impact", { method: "POST", body: JSON.stringify(change) }),
+    bypassImpact: (enabled: boolean) =>
+      request<BypassImpact>("/api/settings/network/bypass/impact", { method: "POST", body: JSON.stringify({ enabled }) }),
+    setBypass: (enabled: boolean) =>
+      request<{ ok: boolean; network: NetworkStatus; reconnected: string[]; note: string }>("/api/settings/network/bypass", {
+        method: "PUT",
+        body: JSON.stringify({ enabled }),
+      }),
   },
 };
 

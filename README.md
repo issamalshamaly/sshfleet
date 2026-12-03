@@ -58,6 +58,22 @@ sshfleet doctor
 
 The [guide](https://github.com/issamalshamaly/sshfleet/blob/main/docs/guide.md#first-run) has the whole first run, and everything after it.
 
+## Behind a full-tunnel VPN
+
+When some servers answer only through your VPN and others only from your own address:
+
+```bash
+sshfleet network set direct --project acme   # these hosts leave directly, past the VPN
+sshfleet network set vpn --host db-internal  # this one goes through it
+sshfleet network bypass install              # once: a root helper and a sudo rule; asks for your password
+sshfleet network bypass on                   # the rest of the machine, the browser included, leaves directly
+```
+
+The same is on the **Network** tab of Settings, for the fleet, a project, an environment or a
+host, and every change says which open connections it closes before it does. The VPN's own
+networks stay with it, and a VPN that reconnects is bypassed again within seconds. The
+[guide](https://github.com/issamalshamaly/sshfleet/blob/main/docs/guide.md#behind-a-full-tunnel-vpn) has every step. Linux only.
+
 ## What you get
 
 ![The fleet: twelve hosts with load, memory, disk, containers and health, alerts first](https://github.com/issamalshamaly/sshfleet/raw/main/docs/images/fleet.png)
@@ -81,6 +97,9 @@ The [guide](https://github.com/issamalshamaly/sshfleet/blob/main/docs/guide.md#f
   teammate or keep in git, with keys and secrets left out.
 * **A record of what was done.** Restarts, copies, shells, searches and settings changes go to an
   audit trail whose lines are chained, so a line changed later shows.
+* **The VPN or straight out, per host.** With a full-tunnel VPN on, choose per project,
+  environment or host whether SSH goes through it or directly, let the rest of the machine bypass
+  it too if you want, and see in the header whether the VPN is up (Linux).
 * **Every page on a phone too**, over an SSH tunnel to your computer.
 * **A command line for scripts**, with `--json` and exit codes that mean something.
 

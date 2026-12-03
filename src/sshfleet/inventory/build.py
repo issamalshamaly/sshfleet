@@ -6,10 +6,15 @@ a server to the environment's file is all that is needed for it to appear.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from ..config import Config, EnvironmentCfg
 from ..config.schema import HostRole
 from .model import LABEL_WIDTH, Environment, Host, Inventory, strip_env_prefix
-from .sshconfig import HostStanza, common_prefix, parse_ssh_config
+from .sshconfig import HostStanza, ProxyRule, common_prefix, parse_ssh_config
+
+#: What the generated config includes last when ``ssh.include_user_config`` is on.
+USER_SSH_CONFIG = Path("~/.ssh/config")
 
 
 def _bastion_aliases(stanzas: list[HostStanza], env_cfg: EnvironmentCfg) -> list[str]:
@@ -45,6 +50,7 @@ def _host_from_stanza(
         user=stanza.user,
         port=stanza.port,
         proxy_jump=stanza.proxy_jump,
+        proxy_command=stanza.proxy_command,
         identity_file=stanza.identity_files[0] if stanza.identity_files else None,
         is_bastion=alias in bastions,
         role=HostRole.parse(override.role),
@@ -70,7 +76,8 @@ def _host_from_stanza(
 
 
 def build_environment(env_cfg: EnvironmentCfg, config: Config) -> Environment:
-    stanzas = parse_ssh_config(env_cfg.ssh_config_path)
+    rules: list[ProxyRule] = []
+    stanzas = parse_ssh_config(env_cfg.ssh_config_path, rules=rules)
     aliases = [s.alias for s in stanzas]
     prefix = None if env_cfg.alias_pattern == "auto" else env_cfg.alias_pattern.rstrip("*")
     if prefix is None:
@@ -92,7 +99,31 @@ def build_environment(env_cfg: EnvironmentCfg, config: Config) -> Environment:
         alias_prefix=prefix,
         key_path=env_cfg.key_path,
         ssh_config_path=env_cfg.ssh_config_path,
+        proxy_rules=[rule for rule in rules if rule.has_proxy],
     )
+
+
+def user_proxy_rules(path: Path = USER_SSH_CONFIG) -> list[ProxyRule]:
+    """The proxies the user's own ssh config sets, its concrete hosts' included: it is read after
+    every environment's file, so for a host whose own file sets none, one here is the one ssh
+    uses. A file that is missing or cannot be read sets none."""
+    rules: list[ProxyRule] = []
+    try:
+        stanzas = parse_ssh_config(path.expanduser(), rules=rules)
+    except OSError:
+        return []
+    for stanza in stanzas:
+        if stanza.has_proxy:
+            rules.append(
+                ProxyRule(
+                    patterns=list(stanza.patterns),
+                    source=stanza.source,
+                    line=stanza.line,
+                    proxy_jump=stanza.proxy_jump,
+                    proxy_command=stanza.proxy_command,
+                )
+            )
+    return [rule for rule in rules if rule.has_proxy]
 
 
 def build_inventory(config: Config) -> Inventory:
@@ -102,6 +133,8 @@ def build_inventory(config: Config) -> Inventory:
     deleted file costs that environment its hosts and nothing else its fleet.
     """
     inventory = Inventory(paused_projects={p.name for p in config.projects if p.paused})
+    if config.ssh.include_user_config:
+        inventory.user_proxy_rules = user_proxy_rules()
     for env_cfg in config.environments:
         try:
             environment = build_environment(env_cfg, config)

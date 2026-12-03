@@ -65,7 +65,7 @@ def evaluate(
         alerts.append(Alert(code=code, severity=severity, message=message, host=snapshot.alias, container=container))
 
     if not snapshot.reachable:
-        code = "BASTION_DOWN" if snapshot.error_kind == "bastion_down" else "UNREACH"
+        code = {"bastion_down": "BASTION_DOWN", "route_unavailable": "NO_PATH"}.get(snapshot.error_kind or "", "UNREACH")
         add(code, Severity.CRIT, snapshot.error_message or "unreachable")
         return alerts
 

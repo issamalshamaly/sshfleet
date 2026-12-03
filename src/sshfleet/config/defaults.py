@@ -46,6 +46,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "strict_host_key_checking": "accept-new",
         "compression": True,
         "include_user_config": False,
+        "network": "system",
+        "vpn_interface": "auto",
+        "direct_interface": "auto",
+        "vpn_bypass": False,
     },
     "tunnels": {},
     "files": {

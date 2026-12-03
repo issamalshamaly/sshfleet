@@ -161,6 +161,10 @@ export function useFleetEvents(): LiveState {
           }
           break;
         }
+        case "network":
+          // The VPN reconnected and the bypass was put back: the Network tab and the header follow.
+          void client.invalidateQueries({ queryKey: ["settings", "network"] });
+          break;
         case "error":
           notifications.show({ title: "server", message: event.message, color: "red" });
           break;

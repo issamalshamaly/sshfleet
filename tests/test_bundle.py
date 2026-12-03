@@ -171,3 +171,34 @@ def test_chosen_environments_carry_their_own_projects_and_nothing_else(context, 
     assert bundle["manifest"]["scope"] == {"projects": ["acme"], "environments": ["Staging"]}
     whole, _ = _build(context, projects=["acme"])
     assert [p["name"] for p in whole["fleet"]["projects"]] == ["acme"] and list(whole["ssh"]) == ["acme-staging"]
+
+
+def test_network_paths_travel_and_interface_names_stay_on_this_machine(context):
+    """Which hosts go through the VPN is fleet knowledge; which interface is the VPN is this
+    machine's."""
+    config = context.config
+    config.ssh.network = "vpn"
+    config.ssh.vpn_interface = "tun3"
+    config.ssh.direct_interface = "wlp8s0"
+    config.ssh.vpn_bypass = True
+    config.projects[0].network = "direct"
+    config.environments[0].network = "system"
+    config.hosts["tst-kong-mobile"].network = "vpn"
+
+    bundle, _ = _build(context)
+    fleet = bundle["fleet"]
+    assert fleet["ssh"]["network"] == "vpn"
+    assert "vpn_interface" not in fleet["ssh"] and "direct_interface" not in fleet["ssh"] and "vpn_bypass" not in fleet["ssh"]
+    assert fleet["projects"][0]["network"] == "direct"
+    assert fleet["environments"][0]["network"] == "system"
+    assert fleet["hosts"]["tst-kong-mobile"]["network"] == "vpn"
+    assert "tun3" not in to_json(bundle).decode()
+
+    local = _build(context, with_local=True)[0]["local"]
+    assert local["ssh"] == {
+        "control_dir": "auto",
+        "include_user_config": False,
+        "vpn_interface": "tun3",
+        "direct_interface": "wlp8s0",
+        "vpn_bypass": True,
+    }

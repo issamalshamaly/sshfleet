@@ -278,3 +278,17 @@ def test_the_cli_diff_exit_codes_suit_a_pre_commit_check(configured, fake_ssh, t
     assert runner.invoke(app, ["config", "diff", str(folder)]).exit_code == 0
     (folder / "ssh" / "test-env").write_text("Include ~/.ssh/*\n")
     assert runner.invoke(app, ["config", "diff", str(folder)]).exit_code == 2
+
+
+def test_an_import_brings_the_network_paths_and_keeps_this_machines_interfaces(context):
+    context.config.ssh.vpn_interface = "tun0"
+    bundle = copy.deepcopy(exported(context))
+    bundle["fleet"]["ssh"]["network"] = "direct"
+    bundle["fleet"]["environments"][0]["network"] = "vpn"
+    bundle["fleet"]["hosts"]["tst-kong-mobile"]["network"] = "system"
+    result = plan(context, bundle)
+    after = result.config_after
+    assert after["ssh"]["network"] == "direct"  # the local value was only the default
+    assert after["ssh"]["vpn_interface"] == "tun0"
+    assert after["environments"][0]["network"] == "vpn"
+    assert after["hosts"]["tst-kong-mobile"]["network"] == "system"

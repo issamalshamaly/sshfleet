@@ -5,6 +5,10 @@ adds a ``Host *`` block with ``ControlMaster auto``. OpenSSH passes ``-F`` down 
 ``ProxyJump`` hop, so the bastion connection is multiplexed too and every later command reuses
 both sockets — that is what makes a 48-host refresh take about a second.
 
+A host set to go through the VPN or directly (network.py) gets a ``ProxyCommand`` that opens its
+connection on that interface (netpin.py). Only hosts sshfleet connects to first get one; the
+hosts behind them follow, because the jump runs with the same ``-F``.
+
 The tool records key *paths* from the config and never opens a key file.
 """
 
@@ -116,6 +120,7 @@ class MuxManager:
             "    UpdateHostKeys no\n",
             "    LogLevel ERROR\n",
         ]
+        lines += self._network_blocks()
 
         for env_cfg in self.config.environments:
             lines.append(f"\n# environment: {_one_line(env_cfg.name, 'environment name')}\n")
@@ -149,6 +154,24 @@ class MuxManager:
         if self.config.ssh.include_user_config:
             lines.append("\nMatch all\nInclude ~/.ssh/config\n")
         return "".join(lines)
+
+    def _network_blocks(self) -> list[str]:
+        """A ``Host`` block per host pinned to a network path. They come before the environments'
+        files because the first value of an option wins in ssh_config, and nothing is written
+        for a host that goes as the system routes it."""
+        if self.inventory is None:
+            return []
+        from .. import network
+
+        pinned = network.pinned(self.config, self.inventory)
+        if not pinned:
+            return []
+        lines = ["\n# network paths (vpn or direct): before the environments' files, so these come first\n"]
+        for route in sorted(pinned, key=lambda r: r.alias):
+            lines.append(f"Host {_one_line(route.alias, 'host alias')}\n")
+            lines.append(f"    ProxyCommand {_one_line(network.dialer_command(route, self.config), f'{route.alias}: network path')}\n")
+            lines.append("    ProxyUseFdpass yes\n")
+        return lines
 
     def write_ssh_config(self) -> Path:
         """Write the generated config (0600) if its content changed."""

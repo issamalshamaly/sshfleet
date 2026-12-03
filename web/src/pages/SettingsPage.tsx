@@ -24,6 +24,7 @@ import {
   IconHistory,
   IconPlayerPlay,
   IconRefresh,
+  IconRoute,
   IconServer2,
   IconStack2,
   IconTransfer,
@@ -37,6 +38,7 @@ import ProjectsTab from "../components/settings/ProjectsTab";
 import ShareTab from "../components/settings/ShareTab";
 import { useEnv } from "../state/env";
 import HostsTab from "../components/settings/HostsTab";
+import { NetworkTab } from "../components/settings/network";
 import { useConfig } from "../hooks/useFleet";
 import { useInvalidateSettings, useSettings } from "../hooks/useSettings";
 import { SOUND_NAMES, play, requestDesktopPermission, unlock } from "../lib/sounds";
@@ -423,7 +425,7 @@ export default function SettingsPage() {
   const settings = useSettings();
   const { project, envIds } = useEnv();
   const [params, setParams] = useSearchParams();
-  const TABS = ["projects", "hosts", "checks", "files", "history", "share"];
+  const TABS = ["projects", "hosts", "checks", "network", "files", "history", "share"];
   const requested = params.get("tab") ?? "";
   const tab = TABS.includes(requested) ? requested : "projects";
 
@@ -448,7 +450,7 @@ export default function SettingsPage() {
         </Tooltip>
       </Group>
 
-      {/* Six tabs wrap into three rows on a phone; there the section is a dropdown instead. */}
+      {/* Seven tabs wrap into three rows on a phone; there the section is a dropdown instead. */}
       <Select
         hiddenFrom="sm"
         label="Section"
@@ -459,6 +461,7 @@ export default function SettingsPage() {
           { value: "projects", label: "Projects" },
           { value: "hosts", label: "Hosts" },
           { value: "checks", label: "Checks" },
+          { value: "network", label: "Network" },
           { value: "files", label: "Paths" },
           { value: "history", label: "History" },
           { value: "share", label: "Export & import" },
@@ -474,6 +477,9 @@ export default function SettingsPage() {
           </Tabs.Tab>
           <Tabs.Tab value="checks" leftSection={<IconClockPlay size={15} />}>
             Checks
+          </Tabs.Tab>
+          <Tabs.Tab value="network" leftSection={<IconRoute size={15} />}>
+            Network
           </Tabs.Tab>
           <Tabs.Tab value="files" leftSection={<IconFolderCog size={15} />}>
             Paths
@@ -495,6 +501,9 @@ export default function SettingsPage() {
         </Tabs.Panel>
         <Tabs.Panel value="checks" pt="md">
           <RefreshTab />
+        </Tabs.Panel>
+        <Tabs.Panel value="network" pt="md">
+          <NetworkTab />
         </Tabs.Panel>
         <Tabs.Panel value="files" pt="md">
           <PathsTab />

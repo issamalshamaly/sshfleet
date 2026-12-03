@@ -123,3 +123,64 @@ def test_the_package_and_pyproject_agree_on_the_version():
 
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]
     assert project["version"] == __version__
+
+
+def test_network_set_writes_the_path_and_the_generated_config(configured, fake_ssh):
+    from sshfleet.config import loader as config_loader
+    from sshfleet.paths import Paths
+
+    runner = CliRunner()
+    result = runner.invoke(app, ["network", "set", "direct", "--project", "lab", "--yes"])
+    assert result.exit_code == 0, result.output
+    assert "3 host(s) take the new path" in result.output
+    paths = Paths.detect()
+    assert config_loader.load(paths.config_file).project("lab").network == "direct"
+    assert "Host tst-bastion\n    ProxyCommand" in paths.ssh_config.read_text()
+    assert {c["alias"] for c in fake_ssh.calls() if c.get("control") == "exit"} == {"tst-bastion", "tst-jenkins-proxy", "tst-kong-mobile"}
+
+    shown = runner.invoke(app, ["network", "--json"])
+    rows = {row["alias"]: row for row in json.loads(shown.output)["data"]["hosts"]}
+    assert rows["tst-order"]["description"] == "via tst-bastion: direct"
+
+    behind = runner.invoke(app, ["network", "set", "vpn", "--host", "tst-order", "--yes"])
+    assert behind.exit_code == 2 and "via tst-bastion" in behind.output
+    assert runner.invoke(app, ["network", "set", "inherit", "--default"]).exit_code == 2
+    assert runner.invoke(app, ["network", "set", "fast", "--default"]).exit_code == 2
+    assert runner.invoke(app, ["network", "set", "vpn"]).exit_code != 0  # where is not said
+
+
+def test_a_cli_restore_closes_the_connections_whose_path_it_changes(configured, fake_ssh):
+    """No web server needs to be running: a connection opened on the old path is closed by the
+    restore itself, not left to idle out."""
+    from sshfleet.history import History
+    from sshfleet.paths import Paths
+
+    runner = CliRunner()
+    runner.invoke(app, ["config", "history"])  # the state before, kept
+    paths = Paths.detect()
+    start = History(paths.history_dir).list(limit=1000)[0][0]
+    assert runner.invoke(app, ["network", "set", "vpn", "--host", "tst-bastion", "--yes"]).exit_code == 0
+    fake_ssh.log.write_text("")
+
+    done = runner.invoke(app, ["config", "restore", start.code, "--yes"])
+    assert done.exit_code == 0, done.output
+    assert "ProxyCommand" not in paths.ssh_config.read_text()
+    assert {c["alias"] for c in fake_ssh.calls() if c.get("control") == "exit"} == {"tst-bastion"}
+
+
+def test_network_set_asks_first_when_a_host_could_not_connect_now(configured, fake_ssh, monkeypatch):
+    from sshfleet import network
+
+    monkeypatch.setattr(
+        network,
+        "interface_status",
+        lambda config, net=None: {"linux": True, "vpn": {"usable": False, "problem": "the VPN is not up", "interface": None, "setting": "auto"},
+                                  "direct": {"usable": True, "problem": "", "interface": "wlan0", "setting": "auto"}},
+    )
+    result = CliRunner().invoke(app, ["network", "set", "vpn", "--env", "testing"], input="n\n")
+    assert result.exit_code != 0
+    assert "cannot connect now" in result.output and "Go ahead?" in result.output
+    from sshfleet.config import loader as config_loader
+    from sshfleet.paths import Paths
+
+    assert config_loader.load(Paths.detect().config_file).environments[0].network is None  # nothing was written

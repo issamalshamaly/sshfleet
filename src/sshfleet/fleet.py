@@ -117,8 +117,12 @@ class FleetService:
             skipped: list[HostSnapshot] = []
             for host in hosts:
                 if host.proxy_jump and host.proxy_jump in down:
-                    message = bastion_results[host.proxy_jump].message or "bastion unreachable"
-                    skipped.append(unreachable(host, "bastion_down", f"via {host.proxy_jump}: {message}"))
+                    result = bastion_results[host.proxy_jump]
+                    message = result.message or "bastion unreachable"
+                    # The jump host is fine; the way to it is not (the VPN is off). Say that,
+                    # rather than calling it down.
+                    kind = "route_unavailable" if result.kind == ErrorKind.ROUTE_UNAVAILABLE else "bastion_down"
+                    skipped.append(unreachable(host, kind, f"via {host.proxy_jump}: {message}"))
                 else:
                     reachable_hosts.append(host)
 

@@ -1,9 +1,10 @@
 """Minimal OpenSSH client-config parser.
 
 Only the keywords the tool needs are kept (``HostName``, ``User``, ``Port``, ``ProxyJump``,
-``IdentityFile`` — the *path*, never the file's content). Keywords are case-insensitive and may
-be separated by whitespace or ``=``; ``Include`` globs are followed once (relative includes
-resolve against ``~/.ssh`` like OpenSSH does).
+``ProxyCommand`` — only whether there is one — and ``IdentityFile`` — the *path*, never the
+file's content). Keywords are case-insensitive and may be separated by whitespace or ``=``;
+``Include`` globs are followed once (relative includes resolve against ``~/.ssh`` like OpenSSH
+does).
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ from __future__ import annotations
 import contextlib
 import glob
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-_WANTED = {"hostname", "user", "port", "proxyjump", "identityfile"}
+_WANTED = {"hostname", "user", "port", "proxyjump", "proxycommand", "identityfile"}
+_PROXY = {"proxyjump", "proxycommand"}
 
 #: Files in ~/.ssh that are never read as configuration, matched by name before anything is
 #: opened. Key material must not be read even by accident — an ``Include ~/.ssh/*`` would
@@ -46,6 +49,8 @@ class HostStanza:
     user: str | None = None
     port: int | None = None
     proxy_jump: str | None = None
+    #: The block has a ProxyCommand of its own (what it runs is not kept).
+    proxy_command: bool = False
     identity_files: list[str] = field(default_factory=list)
     source: Path | None = None
     line: int = 0
@@ -58,6 +63,82 @@ class HostStanza:
     def is_wildcard(self) -> bool:
         return any(ch in p for p in self.patterns for ch in "*?!")
 
+    @property
+    def has_proxy(self) -> bool:
+        return bool(self.proxy_jump or self.proxy_command)
+
+
+@dataclass(slots=True)
+class ProxyRule:
+    """A ProxyJump or ProxyCommand that can cover more than one host: in a ``Host`` block with a
+    pattern, at the top of a file (every host), or in a ``Match`` block.
+
+    Hosts are parsed one concrete block at a time, so these would otherwise go unseen, and a host
+    they cover would look like one sshfleet connects to first.
+    """
+
+    #: The ``Host`` patterns; empty for a ``Match`` block, whose hosts are not worked out.
+    patterns: list[str]
+    source: Path | None = None
+    line: int = 0
+    proxy_jump: str | None = None
+    proxy_command: bool = False
+
+    @property
+    def in_match(self) -> bool:
+        return not self.patterns
+
+    @property
+    def has_proxy(self) -> bool:
+        return bool(self.proxy_jump or self.proxy_command)
+
+    @property
+    def keyword(self) -> str:
+        return "ProxyJump" if self.proxy_jump else "ProxyCommand"
+
+    @property
+    def where(self) -> str:
+        if self.source is None:
+            return f"line {self.line}"
+        try:
+            shown = "~/" + str(self.source.relative_to(Path.home()))
+        except ValueError:
+            shown = str(self.source)
+        return f"{shown}:{self.line}"
+
+    def covers(self, alias: str) -> bool:
+        return not self.in_match and host_matches(alias, self.patterns)
+
+
+def _glob_re(pattern: str) -> re.Pattern[str]:
+    """An ssh_config pattern as a regex: ``*`` and ``?`` are the only wildcards."""
+    return re.compile("".join(".*" if ch == "*" else "." if ch == "?" else re.escape(ch) for ch in pattern) + r"\Z", re.S)
+
+
+def host_matches(name: str, patterns: Iterable[str]) -> bool:
+    """Whether a ``Host`` line with these patterns applies to ``name``, as OpenSSH decides it: a
+    negated pattern that matches rules it out, otherwise any matching pattern lets it in."""
+    name = name.lower()
+    found = False
+    for pattern in patterns:
+        negated = pattern.startswith("!")
+        if _glob_re(pattern.lstrip("!").lower()).match(name):
+            if negated:
+                return False
+            found = True
+    return found
+
+
+def _set_proxy(target: HostStanza | ProxyRule, keyword: str, value: str) -> None:
+    """ProxyJump and ProxyCommand compete, and the first one given wins (ssh_config(5)).
+    ``none`` turns proxying off; it is taken as not set."""
+    if target.proxy_jump or target.proxy_command or value.strip().lower() == "none":
+        return
+    if keyword == "proxyjump":
+        target.proxy_jump = value.split(",")[0].strip()  # only the first hop matters to us
+    else:
+        target.proxy_command = True
+
 
 def _tokens(line: str) -> tuple[str, str] | None:
     stripped = line.strip()
@@ -69,12 +150,16 @@ def _tokens(line: str) -> tuple[str, str] | None:
     return parts[0].lower(), parts[1].strip()
 
 
-def parse_ssh_config(path: Path, *, _seen: set[Path] | None = None) -> list[HostStanza]:
+def parse_ssh_config(
+    path: Path, *, rules: list[ProxyRule] | None = None, _seen: set[Path] | None = None
+) -> list[HostStanza]:
     """Parse one config file (following ``Include``) into concrete host stanzas.
 
     Wildcard stanzas (``Host *``) are dropped from the result but their values are *not*
     applied to other hosts — the tool only needs per-host identity, and OpenSSH itself still
-    applies the real file's wildcards when it connects.
+    applies the real file's wildcards when it connects. A ProxyJump or ProxyCommand outside a
+    concrete stanza is the exception: given a ``rules`` list, each is added to it, in the order
+    the files are read.
     """
     seen = _seen if _seen is not None else set()
     path = path.expanduser()
@@ -97,6 +182,10 @@ def parse_ssh_config(path: Path, *, _seen: set[Path] | None = None) -> list[Host
 
     stanzas: list[HostStanza] = []
     current: HostStanza | None = None
+    # Where a ProxyJump/ProxyCommand that is not a concrete host's goes: the wildcard Host block
+    # or Match block being read, or the top of the file, which applies to every host.
+    rule: ProxyRule | None = None
+    top = True
 
     for lineno, raw in enumerate(text.splitlines(), start=1):
         parsed = _tokens(raw)
@@ -107,6 +196,11 @@ def parse_ssh_config(path: Path, *, _seen: set[Path] | None = None) -> list[Host
         if keyword == "host":
             current = HostStanza(patterns=value.split(), source=path, line=lineno)
             stanzas.append(current)
+            top = False
+            rule = None
+            if current.is_wildcard and rules is not None:
+                rule = ProxyRule(patterns=list(current.patterns), source=path, line=lineno)
+                rules.append(rule)
             continue
 
         if keyword == "include":
@@ -117,12 +211,24 @@ def parse_ssh_config(path: Path, *, _seen: set[Path] | None = None) -> list[Host
                 for found in sorted(glob.glob(str(expanded))):
                     found_path = Path(found)
                     if found_path.is_file() and not looks_like_key(found_path):
-                        stanzas.extend(parse_ssh_config(found_path, _seen=seen))
+                        stanzas.extend(parse_ssh_config(found_path, rules=rules, _seen=seen))
             continue
 
         if keyword == "match":
             current = None  # values inside a Match block are conditional; ignore them
+            top = False
+            rule = None
+            if rules is not None:
+                rule = ProxyRule(patterns=[], source=path, line=lineno)
+                rules.append(rule)
             continue
+
+        if keyword in _PROXY and rules is not None and (current is None or current.is_wildcard):
+            if top and rule is None:
+                rule = ProxyRule(patterns=["*"], source=path, line=lineno)
+                rules.append(rule)
+            if rule is not None:
+                _set_proxy(rule, keyword, value)
 
         if current is None or keyword not in _WANTED:
             continue
@@ -134,8 +240,8 @@ def parse_ssh_config(path: Path, *, _seen: set[Path] | None = None) -> list[Host
         elif keyword == "port":
             with contextlib.suppress(ValueError):
                 current.port = int(value)
-        elif keyword == "proxyjump":
-            current.proxy_jump = value.split(",")[0].strip()  # only the first hop matters to us
+        elif keyword in _PROXY:
+            _set_proxy(current, keyword, value)
         elif keyword == "identityfile":
             current.identity_files.append(value.strip('"'))
 

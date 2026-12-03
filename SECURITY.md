@@ -79,6 +79,29 @@ Each container command is built from a fixed list of verbs, and a container name
 before it is used; `tests/test_containers.py` holds both. The deny list of the Files page is
 checked against what a path resolves to on the host, before anything is read.
 
+## What runs as root on this machine
+
+Nothing, unless you turn on letting the rest of the machine bypass a full-tunnel VPN
+([configuration.md](docs/configuration.md#the-rest-of-this-machine)). That needs routes changed,
+which needs root, so `sshfleet network bypass install` installs, after showing them and with your
+`sudo` password:
+
+* `/usr/local/libexec/sshfleet-vpn-bypass`, a copy of `src/sshfleet/vpn_bypass_helper.py`, owned
+  by root and mode 0755. It runs with the system's `/usr/bin/python3 -I -S` (never a virtualenv's),
+  imports only the standard library, and takes exactly one argument: `on` removes the IPv4 routes
+  through a VPN interface that are `0.0.0.0/0`, `0.0.0.0/1` or `128.0.0.0/1`; `off` puts back the
+  ones it removed. It reads `/proc/net/route` and `/sys/class/net`, writes only
+  `/run/sshfleet-vpn-bypass.json`, and runs `ip route del`/`add` with arguments built from what
+  it read and checked.
+* `/etc/sudoers.d/sshfleet-vpn-bypass`, mode 0440, checked with `visudo` before it is put in
+  place: `<you> ALL=(root) NOPASSWD: /usr/local/libexec/sshfleet-vpn-bypass on,
+  /usr/local/libexec/sshfleet-vpn-bypass off`.
+
+sshfleet runs it with `sudo -n` and refuses to when the installed file, or its folder, can be
+changed by anyone but root, or differs from the copy in the installed version of sshfleet. So
+anything that runs as you can switch the bypass on or off, and do no more as root than that.
+`sshfleet network bypass uninstall` removes both files.
+
 ## Things worth knowing when you deploy it
 
 * Log search output can contain whatever your services log. Bundles are written under

@@ -183,7 +183,13 @@ def assert_clean(raw: bytes, secrets: list[str]) -> None:
 
 
 #: config.yaml settings that describe this machine rather than the fleet.
-_LOCAL_SETTINGS = {"files": ("download_dir",), "ssh": ("control_dir", "include_user_config"), "logs": ("display_tz",)}
+#: The network paths (``ssh.network`` and each project's, environment's and host's) are fleet
+#: knowledge and travel; which interface is the VPN and which leads out directly is this machine's.
+_LOCAL_SETTINGS = {
+    "files": ("download_dir",),
+    "ssh": ("control_dir", "include_user_config", "vpn_interface", "direct_interface", "vpn_bypass"),
+    "logs": ("display_tz",),
+}
 
 
 def build(

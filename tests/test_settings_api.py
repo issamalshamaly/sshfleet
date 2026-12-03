@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -446,7 +447,7 @@ async def test_a_project_is_created_empty_and_an_environment_moves_into_it(web):
     created = await client.post("/api/settings/projects", json={"name": "acme", "color": "violet"})
     assert created.status_code == 200, created.text
     assert created.json()["project"] == {
-        "name": "acme", "color": "violet", "description": "", "environments": [], "hosts": 0, "paused": False
+        "name": "acme", "color": "violet", "description": "", "environments": [], "hosts": 0, "paused": False, "network": None
     }
 
     response = await client.patch("/api/settings/environments/testing", json={"project": "acme"})
@@ -723,3 +724,106 @@ async def test_sounds_are_a_setting_with_known_names(web):
     assert state.context.config.ui["open_ssh"] == "auto"  # the rest of ui survived
 
     assert (await client.put("/api/settings/sounds", json={"warn": "kazoo"})).status_code == 400
+
+
+# ----------------------------------------------------------------------------- network paths
+
+
+async def test_settings_report_the_network_and_each_hosts_path(web):
+    client, _ = web
+    settings = (await client.get("/api/settings")).json()
+    assert settings["network"]["default"] == "system"
+    assert settings["network"]["counts"]["system"] == 8 and settings["network"]["pinned"] == 0
+    assert "machine" in settings["network"] and "vpn" in settings["network"]["machine"]
+    env = settings["environments"][0]
+    assert env["network"] is None and env["network_inherited"] == {"mode": "system", "origin": "default", "name": ""}
+
+    hosts = {h["alias"]: h for h in (await client.get("/api/settings/hosts")).json()}
+    assert hosts["tst-bastion"]["route"]["settable"] is True
+    assert hosts["tst-order"]["route"]["origin"] == "bastion" and hosts["tst-order"]["route"]["description"] == "via tst-bastion: system"
+
+
+async def test_a_project_path_is_inherited_and_the_changed_first_hops_are_reconnected(web, fake_ssh):
+    client, state = web
+    response = await client.patch("/api/settings/projects/lab", json={"network": "direct"})
+    assert response.status_code == 200, response.text
+    assert response.json()["project"]["network"] == "direct"
+    assert state.context.config.project("lab").network == "direct"
+
+    hosts = {h["alias"]: h for h in (await client.get("/api/settings/hosts")).json()}
+    assert hosts["tst-bastion"]["route"]["mode"] == "direct" and hosts["tst-bastion"]["route"]["origin"] == "project"
+    assert hosts["tst-order"]["route"]["description"] == "via tst-bastion: direct"
+    assert hosts["tst-bastion"]["network_inherited"] == {"mode": "direct", "origin": "project", "name": "lab"}
+
+    exits = {call["alias"] for call in fake_ssh.calls() if call.get("control") == "exit"}
+    assert exits == {"tst-bastion", "tst-jenkins-proxy", "tst-kong-mobile"}  # the hosts behind them go with them
+    text = state.context.mux.ssh_config.read_text()
+    assert "Host tst-bastion\n    ProxyCommand" in text and "Host tst-order\n" not in text
+
+    entries = [json.loads(line) for line in state.context.paths.audit_file.read_text().splitlines()]
+    assert any(e["action"] == "network.reconnect" for e in entries)
+
+
+async def test_a_host_behind_a_jump_host_cannot_have_its_own_path(web):
+    client, _ = web
+    response = await client.patch("/api/settings/hosts/tst-order", json={"network": "vpn"})
+    assert response.status_code == 400
+    assert "via tst-bastion" in response.json()["detail"]
+
+    response = await client.patch("/api/settings/hosts/tst-kong-mobile", json={"network": "vpn"})
+    assert response.status_code == 200, response.text
+    hosts = {h["alias"]: h for h in (await client.get("/api/settings/hosts")).json()}
+    assert hosts["tst-kong-mobile"]["network"] == "vpn" and hosts["tst-kong-mobile"]["route"]["origin"] == "host"
+
+    response = await client.patch("/api/settings/hosts/tst-kong-mobile", json={"network": ""})
+    assert response.status_code == 200
+    assert (await client.get("/api/settings")).json()["network"]["pinned"] == 0
+
+
+async def test_an_environment_path_and_a_bad_value(web):
+    client, _ = web
+    response = await client.patch("/api/settings/environments/testing", json={"network": "vpn"})
+    assert response.status_code == 200, response.text
+    assert response.json()["environment"]["network"] == "vpn"
+    bad = await client.patch("/api/settings/environments/testing", json={"network": "tunnel"})
+    assert bad.status_code == 400 and "network must be one of" in bad.json()["detail"]
+
+
+async def test_the_impact_of_a_change_is_worked_out_and_nothing_is_changed(web, fake_ssh):
+    client, state = web
+    response = await client.post("/api/settings/network/impact", json={"scope": "environment", "target": "testing", "network": "vpn"})
+    assert response.status_code == 200, response.text
+    impact = response.json()
+    assert {c["alias"] for c in impact["changes"]} == set(state.context.inventory.by_alias)
+    assert "reconnect" in impact and "unreachable" in impact and "sensitive" in impact
+    assert state.context.config.environments[0].network is None
+    assert not [call for call in fake_ssh.calls() if call.get("control") == "exit"]
+
+    unknown = await client.post("/api/settings/network/impact", json={"scope": "project", "target": "nope", "network": "vpn"})
+    assert unknown.status_code == 400
+
+
+async def test_the_fleet_default_and_the_interfaces_are_set_and_checked(web):
+    client, state = web
+    response = await client.put("/api/settings/network", json={"default": "direct", "vpn_interface": "tun1"})
+    assert response.status_code == 200, response.text
+    assert state.context.config.ssh.network == "direct" and state.context.config.ssh.vpn_interface == "tun1"
+    assert response.json()["network"]["counts"]["direct"] == 8
+
+    bad = await client.put("/api/settings/network", json={"direct_interface": "eth0 && reboot"})
+    assert bad.status_code == 400
+    assert state.context.config.ssh.direct_interface == "auto"
+
+
+async def test_a_path_changed_on_disk_reconnects_too(web, fake_ssh):
+    """A hand edit, the CLI, a restore or an import all end in a reload from disk."""
+    _client, state = web
+    from sshfleet.config import loader as config_loader
+
+    on_disk = config_loader.load(state.context.paths.config_file)
+    on_disk.environments[0].network = "vpn"
+    config_loader.save(on_disk, state.context.paths.config_file)
+    summary = await state.reload(reason="found on disk")
+    assert summary["reconnected"] == ["tst-bastion", "tst-jenkins-proxy", "tst-kong-mobile"]
+    again = await state.reload(reason="nothing changed")
+    assert again["reconnected"] == []

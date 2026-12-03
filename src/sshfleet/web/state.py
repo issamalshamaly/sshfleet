@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .. import network
 from ..bundle import StalePlan, apply_import, plan_import
 from ..collector import transitions
 from ..config import ConfigError
@@ -25,6 +26,7 @@ from ..fleet import FleetService
 from ..history import History, StateRecord, apply_restore, plan_restore, restored_reason, tracked_files
 from ..inventory import EnvScope, PausedBy, build_inventory
 from ..tunnels import TunnelManager, TunnelWatcher
+from ..vpn_bypass import BypassWatcher
 from .session import LaunchCodes, ensure_keys
 
 QUEUE_SIZE = 2000
@@ -91,8 +93,12 @@ class WebState:
         self.context = context
         self.fleet = FleetService(context)
         self.tunnels = TunnelManager(context.config, context.mux, context.paths.tunnels_file)
+        #: Each host's network path as of the last reload. Kept rather than worked out again at the
+        #: next one, because a settings endpoint changes the config in memory before it reloads.
+        self._network_paths = network.path_keys(context.config, context.inventory)
         self.events = Broadcaster()
         self.tunnel_watch = TunnelWatcher(self.tunnels, self.events.publish, context.audit.append)
+        self.bypass_watch = BypassWatcher(config=lambda: self.context.config, audit=context.audit.append, publish=self.events.publish)
         keys, warning = ensure_keys(context.paths.web_session_file)
         if warning:
             context.warnings.append(warning)
@@ -110,6 +116,7 @@ class WebState:
         self._background: set[asyncio.Task] = set()
         self._watch_task: asyncio.Task | None = None
         self._tunnel_task: asyncio.Task | None = None
+        self._bypass_task: asyncio.Task | None = None
         self._fingerprints: dict[str, tuple[float, int]] = {}
         self._wake = asyncio.Event()
         #: Set when the server starts shutting down; see begin_shutdown.
@@ -137,10 +144,11 @@ class WebState:
         self._loop_task = asyncio.create_task(self._refresh_loop(), name="fleet-refresh-loop")
         self._watch_task = asyncio.create_task(self._watch_loop(), name="config-watch-loop")
         self._tunnel_task = asyncio.create_task(self.tunnel_watch.run(), name="tunnel-watch-loop")
+        self._bypass_task = asyncio.create_task(self.bypass_watch.run(), name="vpn-bypass-watch-loop")
 
     async def stop(self) -> None:
         self.events.close()
-        for task in (self._loop_task, self._watch_task, self._tunnel_task):
+        for task in (self._loop_task, self._watch_task, self._tunnel_task, self._bypass_task):
             if task:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -361,6 +369,7 @@ class WebState:
         context = self.context
         before = {h.alias: (h.hostname, h.user, h.port, h.proxy_jump, h.identity_file, h.env) for h in context.inventory.hosts()}
         paused_before = _paused(context.inventory)
+        paths_before = self._network_paths
 
         try:
             if reload_config:
@@ -409,6 +418,14 @@ class WebState:
         for alias in resumed:
             context.audit.append("host.resume", env=inventory.host(alias).env, host=alias, status="ok")
 
+        # A host whose network path changed is reconnected now, whatever changed it (the page, the
+        # CLI, a restore, an import, a hand edit): an open connection keeps the interface it was
+        # opened on for as long as it lives. Hosts behind it go with it.
+        self._network_paths = network.path_keys(context.config, inventory)
+        moved = [alias for alias in network.reconnect_needed(paths_before, self._network_paths) if alias not in paused_after]
+        if moved:
+            await self._reconnect(moved)
+
         self._fingerprints = self._fingerprint()
         self.last_reload = time.time()
         self.last_reload_reason = reason
@@ -420,6 +437,7 @@ class WebState:
             "added": added,
             "removed": removed,
             "changed": changed,
+            "reconnected": moved,
             "hosts": len(after),
             "warnings": list(inventory.warnings),
             "environments": [e.id for e in inventory.environments],
@@ -430,7 +448,8 @@ class WebState:
             "previous_state": previous.id if previous else None,
         }
         self.events.publish({"type": "inventory", **summary})
-        for alias in sorted(set(added + changed + resumed)):
+        behind = [a for a, r in network.routes(context.config, inventory).items() if r.first_hop in moved] if moved else []
+        for alias in sorted(set(added + changed + resumed + behind)):
             self.spawn(self.refresh(alias=alias))
         self.wake()
         return summary
@@ -517,6 +536,23 @@ class WebState:
                 "plan": plan.to_dict(),
                 "reload": summary,
             }
+
+    async def _reconnect(self, aliases: list[str], why: str = "take a new network path") -> None:
+        """Close the connections of hosts whose network path just changed, so the next one takes
+        the new path. ``ssh -O exit`` only speaks to the local control socket; tunnels over these
+        connections are opened again by the watcher, and the refresh that follows reconnects."""
+        context = self.context
+        await asyncio.gather(*(context.mux.stop(alias) for alias in aliases), return_exceptions=True)
+        context.audit.append(
+            "network.reconnect",
+            status="ok",
+            note=f"{len(aliases)} host(s) {why}: " + ", ".join(aliases[:20]) + (" …" if len(aliases) > 20 else ""),
+        )
+
+    async def reconnect(self, aliases: list[str], why: str) -> None:
+        """``_reconnect`` for a change that is not a reload's, such as the VPN bypass."""
+        if aliases:
+            await self._reconnect(aliases, why)
 
     async def _disconnect(self, aliases: list[str]) -> None:
         """Close everything open to hosts whose monitoring was just paused, and forget them.

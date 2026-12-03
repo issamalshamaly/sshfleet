@@ -244,8 +244,8 @@ the prompt appears immediately.
 sshfleet forget it; the SSH config file is not touched.
 
 **Hosts.** The Hosts tab lists every stanza in your SSH config files and lets you add, edit,
-rename or remove one, including which host it connects through — pick a jump host or choose a
-direct connection. What you are about to write is shown as the exact stanza before you save.
+rename or remove one, including which host it connects through — pick a jump host, or none.
+What you are about to write is shown as the exact stanza before you save.
 
 Edits are surgical: only the lines of that one stanza are rewritten, so comments, ordering and
 everything else in the file survive byte for byte, and the files stay plain OpenSSH that
@@ -264,6 +264,12 @@ are watched, so a host you add in an editor appears a couple of seconds after yo
 restarting anything: the inventory is rebuilt, the new host is checked immediately, and the page
 says what moved. There is a **Reload now** button on the Files tab for when you want it at once.
 
+**Network.** With a full-tunnel VPN on, choose per project, environment or host whether its SSH
+connection goes through the VPN or straight out of your own network, and let the rest of this
+machine bypass the VPN too. The Network tab shows which interfaces are in use and how many hosts
+take each path; a change that would close open connections, or leave a host unable to connect,
+asks first. [Behind a full-tunnel VPN](#behind-a-full-tunnel-vpn) below has every step.
+
 **Checks.** How often the fleet is polled, from 5 seconds to an hour, or off for manual refreshes
 only. The default is every two minutes. It applies the moment you save — the loop is woken rather
 than left sleeping on the old interval. The same tab holds the connection and status-script
@@ -274,6 +280,82 @@ few built-in patterns (synthesised in the browser; no audio files), with a mute 
 header and an optional desktop notification for critical alerts while the tab is in the
 background. Browsers only allow sound after the page has been clicked once. The choice is saved
 in the config, so it follows you between browsers.
+
+## Behind a full-tunnel VPN
+
+A full-tunnel VPN (OpenVPN's `redirect-gateway def1`, a WireGuard `0.0.0.0/0`) sends everything
+this machine does through it. When some servers answer only through the VPN and others only from
+your own address, two settings help, and they work together. Both need Linux.
+
+### Choosing the path per host
+
+1. Open **Settings › Network**. *This machine, now* shows which interface is the VPN (`tun0`) and
+   which leads out directly (`wlp8s0`, `eth0`). Leave both on `auto`: it finds them each time a
+   connection opens, so a VPN that reconnects under another name is followed. Type a name only if
+   `auto` picks the wrong one.
+2. Choose the path where it covers the most hosts at once: the fleet default on the Network tab,
+   a project or an environment in its own form, a single host in the Hosts tab. Each is
+   **System routing**, **Through the VPN** or **Directly, bypassing the VPN**, and the nearest
+   wins: the host, then its environment, then its project, then the fleet. **Inherit** shows
+   what a level would take, and from where.
+3. Save. When the change would close open connections, or a host could not connect right now
+   (it is set to the VPN and the VPN is off), a window lists them first.
+4. Check it: the header shows **VPN · tun0** or **VPN off**, the Hosts tab shows each host's path,
+   and `sshfleet network` prints every host's path and why it has it.
+
+A host reached through a jump host goes whichever way its jump host goes: set the jump host. The
+same from a terminal:
+
+```bash
+sshfleet network set direct --project acme      # every host of the project leaves directly
+sshfleet network set vpn --host db-internal     # one host through the VPN
+sshfleet network set inherit --env staging      # drop the environment's own setting
+sshfleet network                                # every host's path, and why
+```
+
+A path that cannot be used is never swapped for another: a host set to the VPN while the VPN is
+off shows **VPN off** and does not connect until it is back.
+
+### Letting the rest of the machine bypass the VPN
+
+To take the browser and every other program out of the VPN as well, keeping only the VPN's own
+networks in it:
+
+1. Once, in a terminal:
+
+   ```bash
+   sshfleet network bypass install
+   ```
+
+   It shows what it is about to install and the exact commands, asks, and then `sudo` asks for
+   your password: a small helper owned by root, and a sudoers rule that lets you run it with `on`
+   or `off` and nothing else ([SECURITY.md](../SECURITY.md#what-runs-as-root-on-this-machine)).
+   It ends with `installed` once sudo runs the helper without asking for a password.
+2. Turn on **Bypass the VPN** in *The rest of this machine* on the Network tab, or run
+   `sshfleet network bypass on`. A window says what still goes through the VPN (its own networks,
+   and the hosts set to go through it), what stops working (sites and servers that let only the
+   VPN's address in) and which open connections reconnect.
+3. Check it: a what-is-my-IP page shows your own address instead of the VPN's, the card says
+   **only the VPN's networks through tun0**, and this prints nothing:
+
+   ```bash
+   ip route | grep -E '^(0|128)\.0\.0\.0/1'
+   ```
+
+4. Keep `sshfleet web` running, ideally [as a background service](#running-it-as-a-background-service).
+   The VPN puts its routes back each time it reconnects, and the web server takes them away again
+   within seconds. Without it they stay until the next `sshfleet network bypass on`.
+
+With the bypass on, **System routing** already sends each host the right way, public addresses
+directly and the VPN's own networks through it, so the per-host paths are only needed for the
+exceptions: a server that lets only the VPN's address in, set to **Through the VPN**.
+
+To undo it, turn the switch off or run `sshfleet network bypass off`: everything goes through the
+VPN again. `sshfleet network bypass uninstall` removes the helper and the sudoers rule.
+
+From a clone of the repository, put `uv run` before each command
+(`uv run sshfleet network bypass install`), or install it once with
+`uv tool install --editable .` so that `sshfleet` works from any folder and follows the code.
 
 ## History, export and import
 
@@ -408,6 +490,8 @@ Three things to know:
 | `tunnel up · down · status` | port forwards |
 | `ssh <alias> [--tab] [--print]` | open a shell |
 | `mux warm · status · reset · stop` | manage the shared connections |
+| `network [set · interfaces]` | each host's path through the VPN or directly, and changing it |
+| `network bypass [on · off · install · uninstall]` | let the rest of this machine leave directly while a full-tunnel VPN is up |
 | `config history · show · restore` | every earlier state of the configuration, and putting one back |
 | `config export · import · diff` | the setup as a bundle: move it, share it, check it |
 | `audit [export\|verify]` | the audit trail, its export as CSV or JSON Lines, and a check of its chain |

@@ -11,16 +11,16 @@ import dataclasses
 import os
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 
-from ... import envsetup
-from ...config import ConfigError, EnvironmentCfg, HostRole, ProjectCfg, TunnelCfg
+from ... import envsetup, network, vpn_bypass
+from ...config import Config, ConfigError, EnvironmentCfg, HostRole, ProjectCfg, TunnelCfg
 from ...config import defaults as D
 from ...config import loader as config_loader
-from ...config.schema import HostOverride
+from ...config.schema import HostOverride, network_mode
 from ...inventory import parse_ssh_config, sshedit
 from ...inventory.sshconfig import looks_like_key
 from ...inventory.sshedit import HostEdit, SshEditError
@@ -70,6 +70,7 @@ def _project_payload(state: WebState, project: ProjectCfg) -> dict[str, Any]:
         "environments": members,
         "hosts": sum(len(state.context.inventory.hosts(name)) for name in members),
         "paused": project.paused,
+        "network": project.network,  # None: the fleet default
     }
 
 
@@ -100,12 +101,25 @@ def _environment_payload(state: WebState, env_cfg: EnvironmentCfg) -> dict[str, 
         "production_set": env_cfg.production is not None,
         "project": env_cfg.project,
         "paused": env_cfg.paused,  # its own flag; its project's is on the project
+        "network": env_cfg.network,  # None: inherited, as network_inherited says
+        "network_inherited": _inherited_by_environment(state, env_cfg),
     }
 
 
-def _host_payload(state: WebState, host) -> dict[str, Any]:
+def _inherited_by_environment(state: WebState, env_cfg: EnvironmentCfg) -> dict[str, str]:
+    """What an environment with no network path of its own takes, and from where."""
+    project = state.context.config.project(env_cfg.project)
+    if project is not None and project.network:
+        return {"mode": project.network, "origin": "project", "name": project.name}
+    return {"mode": state.context.config.ssh.network, "origin": "default", "name": ""}
+
+
+def _host_payload(state: WebState, host, routes: dict[str, network.Route] | None = None) -> dict[str, Any]:
     config = state.context.config
     override = config.hosts.get(host.alias)
+    if routes is None:
+        routes = network.routes(config, state.context.inventory)
+    route = routes.get(host.alias)
     return {
         "alias": host.alias,
         "env": host.env,
@@ -135,7 +149,22 @@ def _host_payload(state: WebState, host) -> dict[str, Any]:
         "source": str(host.source) if host.source else None,
         "editable": bool(host.source) and os.access(host.source, os.W_OK),
         "override": bool(override),
+        "network": override.network if override else None,
+        "route": route.to_dict() if route else None,
+        # What this host takes when it has no path of its own (its environment's, project's or
+        # the fleet default), so the form can show it.
+        "network_inherited": _inherited_by_host(state, host),
     }
+
+
+def _inherited_by_host(state: WebState, host) -> dict[str, str]:
+    config = state.context.config
+    env_cfg = next((e for e in config.environments if e.id == host.env), None)
+    if env_cfg is not None and env_cfg.network:
+        return {"mode": env_cfg.network, "origin": "environment", "name": env_cfg.name}
+    if env_cfg is not None:
+        return _inherited_by_environment(state, env_cfg)
+    return {"mode": config.ssh.network, "origin": "default", "name": ""}
 
 
 # ------------------------------------------------------------------------------ reading
@@ -173,13 +202,15 @@ async def settings(request: Request):
         "last_reload": state.last_reload,
         "last_reload_reason": state.last_reload_reason,
         "warnings": context.warnings,
+        "network": _network_status(state),
     }
 
 
 @router.get("/hosts")
 async def hosts(request: Request, env: str | None = None):
     state = _state(request)
-    return [_host_payload(state, h) for h in state.context.inventory.hosts(env)]
+    routes = network.routes(state.context.config, state.context.inventory)
+    return [_host_payload(state, h, routes) for h in state.context.inventory.hosts(env)]
 
 
 @router.get("/ssh-configs")
@@ -241,6 +272,15 @@ class ProjectPatch(BaseModel):
     color: str | None = None
     description: str | None = None
     paused: bool | None = None  # stop monitoring every host in it, closing what is open to them
+    network: str | None = None  # system | vpn | direct; "" inherits the fleet default
+
+
+def _network_value(value: str | None, where: str) -> str | None:
+    """A network path from a form: one of NETWORK_MODES, or None for "inherit"."""
+    try:
+        return network_mode(value, where)
+    except ConfigError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/projects")
@@ -284,17 +324,27 @@ async def update_project(request: Request, name: str, body: ProjectPatch):
     pausing = body.paused is not None and body.paused != project.paused
     if pausing:
         project.paused = bool(body.paused)
+    routing = False
+    if body.network is not None:
+        chosen = _network_value(body.network, f"project {project.name!r}")
+        routing = chosen != project.network
+        project.network = chosen
     _save(state)
-    if pausing:
-        # Only a pause changes what is connected to; the reload closes or reopens it now.
-        await state.reload(reason=f"project {project.name} {'paused' if project.paused else 'resumed'}")
+    if pausing or routing:
+        # A pause or a network path changes what is connected to, and how; the reload closes or
+        # reopens it now.
+        what = ("paused" if project.paused else "resumed") if pausing else f"network {project.network or 'inherited'}"
+        await state.reload(reason=f"project {project.name} {what}")
     else:
         await state.record_state(f"project {project.name} changed", source="web")
+    notes = [("paused" if project.paused else "resumed")] if pausing else []
+    if routing:
+        notes.append(f"network {project.network or 'inherited'}")
     state.context.audit.append(
         "settings.project.update",
         target=project.name,
         status="ok",
-        note=("paused" if project.paused else "resumed") if pausing else None,
+        note="; ".join(notes) or None,
     )
     return {"ok": True, "project": _project_payload(state, project)}
 
@@ -345,6 +395,7 @@ class EnvironmentBody(BaseModel):
     project: str  # an environment always belongs to one
     replace: bool = False
     production: bool | None = None  # None: its name decides until it is set (the form always sets it)
+    network: str | None = None  # system | vpn | direct; None or "" inherits its project's
 
     # Each of these is written into the generated ssh config, one line per value.
     _single_line = field_validator("name", "ssh_config_path", "key_path", "short")(_one_line)
@@ -360,6 +411,7 @@ class EnvironmentPatch(BaseModel):
     project: str | None = None  # moves it to another project; never empty
     paused: bool | None = None  # stop monitoring every host in it, closing what is open to them
     production: bool | None = None  # a restart there needs the container's name typed
+    network: str | None = None  # system | vpn | direct; "" inherits its project's
 
     _single_line = field_validator("ssh_config_path", "key_path", "short")(_one_line)
 
@@ -458,6 +510,7 @@ async def add_environment(request: Request, body: EnvironmentBody):
         raise HTTPException(400, str(exc)) from exc
     except OSError as exc:
         raise HTTPException(400, f"cannot create {path}: {exc.strerror or exc}") from exc
+    env_cfg.network = _network_value(body.network, f"environment {env_cfg.name!r}")
 
     _save(state)
     summary = await state.reload(reason=f"environment {env_cfg.project}/{env_cfg.name} registered")
@@ -523,6 +576,11 @@ async def update_environment(request: Request, env_id: str, body: EnvironmentPat
     marking = body.production is not None and body.production != env_cfg.is_production
     if body.production is not None:
         env_cfg.production = body.production
+    routing = False
+    if body.network is not None:
+        chosen = _network_value(body.network, f"environment {env_cfg.name!r}")
+        routing = chosen != env_cfg.network
+        env_cfg.network = chosen
 
     _save(state)
     summary = await state.reload(reason=f"environment {env_cfg.project}/{env_cfg.name} changed")
@@ -532,7 +590,8 @@ async def update_environment(request: Request, env_id: str, body: EnvironmentPat
         status="ok",
         note="; ".join(
             [*([("paused" if env_cfg.paused else "resumed")] if pausing else []),
-             *([("marked production" if env_cfg.production else "marked not production")] if marking else [])]
+             *([("marked production" if env_cfg.production else "marked not production")] if marking else []),
+             *([f"network {env_cfg.network or 'inherited'}"] if routing else [])]
         ) or None,
     )
     return {"ok": True, "environment": _environment_payload(state, env_cfg), "reload": summary}
@@ -666,6 +725,7 @@ class HostPatch(BaseModel):
     ignored_containers: list[str] | None = None
     connect_timeout_s: int | None = None  # 0 = use the fleet-wide budget
     paused: bool | None = None  # stop monitoring: no connection to it, and the open one is closed
+    network: str | None = None  # system | vpn | direct; "" inherits its environment's
 
 
 def _edit_from(body: HostBody | HostPatch) -> HostEdit:
@@ -744,6 +804,23 @@ def _apply_override(state: WebState, alias: str, **fields: Any) -> None:
             touched = True
     if touched:
         config.hosts[alias] = override
+
+
+def _apply_network(state: WebState, alias: str, value: str) -> None:
+    """A host's own network path. Only a host sshfleet connects to first can have one: one behind
+    a jump host goes the way its jump host goes, and one whose SSH file says how to reach it
+    keeps that."""
+    chosen = _network_value(value, alias)
+    config = state.context.config
+    if chosen is not None:
+        route = network.routes(config, state.context.inventory).get(alias)
+        if route is not None and not route.settable:
+            if route.origin == "bastion":
+                raise HTTPException(400, f"{alias} is reached via {route.detail}, so it goes the way {route.detail} goes: set the path there")
+            raise HTTPException(400, f"{alias}'s SSH config decides how it is reached ({route.detail}); sshfleet does not override it")
+    override = config.hosts.get(alias) or HostOverride()
+    override.network = chosen
+    config.hosts[alias] = override
 
 
 def _apply_health(state: WebState, alias: str, body: HostBody | HostPatch) -> None:
@@ -861,6 +938,8 @@ async def update_host(request: Request, alias: str, body: HostPatch):
         paused=body.paused,
     )
     _apply_health(state, key, body)
+    if body.network is not None:
+        _apply_network(state, key, body.network)
     _save(state)
     summary = await state.reload(reason=f"host {key} changed")
     state.context.audit.append(
@@ -1079,6 +1158,193 @@ async def set_refresh(request: Request, body: RefreshBody):
     state.wake()  # cut the current wait short so the new interval applies now
     state.context.audit.append("settings.refresh", status="ok", note=f"every {refresh.fast_s}s")
     return {"ok": True, "refresh": {f: getattr(refresh, f) for f in ("fast_s", "stale_after_s", "collector_timeout_s", "connect_timeout_s")}}
+
+
+# ------------------------------------------------------------------------------ network paths
+
+
+class NetworkBody(BaseModel):
+    default: str | None = None  # the fleet-wide path: system | vpn | direct
+    vpn_interface: str | None = None  # auto, or an interface name
+    direct_interface: str | None = None
+
+
+class ImpactBody(BaseModel):
+    """A network change to look at before it is made."""
+
+    scope: Literal["default", "project", "environment", "host"]
+    target: str = ""  # the project, environment id or host alias; empty for the default
+    network: str | None = None  # the new path; "" inherits
+    vpn_interface: str | None = None
+    direct_interface: str | None = None
+
+
+def _apply_interfaces(config: Config, vpn: str | None, direct: str | None) -> None:
+    for key, value in (("vpn_interface", vpn), ("direct_interface", direct)):
+        if value is not None:
+            setattr(config.ssh, key, config_loader.interface_setting(value, f"ssh.{key}"))
+
+
+def _apply_change(config: Config, body: ImpactBody) -> None:
+    """``body``'s change, done to ``config``; ConfigError or KeyError when it names nothing."""
+    _apply_interfaces(config, body.vpn_interface, body.direct_interface)
+    if body.network is None:
+        return
+    if body.scope == "default":
+        config.ssh.network = network_mode(body.network, "ssh.network") or "system"
+    elif body.scope == "project":
+        project = config.project(body.target)
+        if project is None:
+            raise KeyError(f"unknown project {body.target!r}")
+        project.network = network_mode(body.network, body.target)
+    elif body.scope == "environment":
+        config.environment(body.target).network = network_mode(body.network, body.target)
+    else:
+        config.hosts.setdefault(body.target, HostOverride()).network = network_mode(body.network, body.target)
+
+
+@router.get("/network")
+async def network_status(request: Request):
+    """This machine's interfaces and how many hosts take each path. Cheap: /proc and /sys only."""
+    return _network_status(_state(request))
+
+
+@router.post("/network/impact")
+async def network_impact(request: Request, body: ImpactBody):
+    """What a network change would do, with nothing changed: which hosts change path, which open
+    connections would be closed for it, the tunnels over them, and which hosts could not connect
+    now. The page asks before saving when any of that is so."""
+    state = _state(request)
+    config = state.context.config
+    inventory = state.context.inventory
+    try:
+        after = network.with_change(config, lambda c: _apply_change(c, body))
+    except (ConfigError, KeyError) as exc:
+        raise HTTPException(400, str(exc).strip("'\"")) from exc
+    moved = network.reconnect_needed(network.path_keys(config, inventory), network.path_keys(after, inventory))
+    open_now = await state.context.mux.status(moved) if moved else {}
+    tunnels = [(t.name, t.via) for t in state.tunnels.status() if t.up]
+    result = network.impact(config, after, inventory, alive=[a for a, ok in open_now.items() if ok], tunnels=tunnels)
+    return result.to_dict()
+
+
+@router.put("/network")
+async def set_network(request: Request, body: NetworkBody):
+    """The fleet-wide path and which interface is which. Hosts whose path changes are reconnected
+    by the reload."""
+    state = _state(request)
+    ssh = state.context.config.ssh
+    before = (ssh.network, ssh.vpn_interface, ssh.direct_interface)
+    try:
+        if body.default is not None:
+            ssh.network = network_mode(body.default, "ssh.network") or "system"
+        _apply_interfaces(state.context.config, body.vpn_interface, body.direct_interface)
+    except ConfigError as exc:
+        ssh.network, ssh.vpn_interface, ssh.direct_interface = before
+        raise HTTPException(400, str(exc)) from exc
+    _save(state)
+    summary = await state.reload(reason="network settings changed")
+    state.context.audit.append(
+        "settings.network",
+        status="ok",
+        note=f"default {ssh.network}; vpn {ssh.vpn_interface}; direct {ssh.direct_interface}",
+    )
+    return {"ok": True, "network": _network_status(state), "reload": summary}
+
+
+def _network_status(state: WebState) -> dict:
+    """network.status, with why the bypass watcher last failed, if it did."""
+    out = network.status(state.context.config, state.context.inventory)
+    out["bypass"]["problem"] = state.bypass_watch.problem
+    return out
+
+
+# --------------------------------------------------------------------------- VPN bypass
+
+
+class BypassBody(BaseModel):
+    enabled: bool
+
+
+def _bypass_moves(state: WebState, enabled: bool) -> list[str]:
+    """The hosts whose connection would leave by another interface if the bypass went to
+    ``enabled`` now: none unless the VPN's catch-all routes would actually go or come back."""
+    config, inventory = state.context.config, state.context.inventory
+    now = vpn_bypass.status(config)
+    routes_change = now["full_tunnel"] if enabled else now["active"]
+    return network.bypass_moves(config, inventory) if routes_change else []
+
+
+@router.post("/network/bypass/impact")
+async def bypass_impact(request: Request, body: BypassBody):
+    """What turning the bypass on or off would do, with nothing changed: which open connections
+    would be closed so they reconnect by the other interface, and what stays with the VPN."""
+    state = _state(request)
+    config, inventory = state.context.config, state.context.inventory
+    now = vpn_bypass.status(config)
+    moving = _bypass_moves(state, body.enabled)
+    open_now = await state.context.mux.status(moving) if moving else {}
+    reconnect = sorted(alias for alias, ok in open_now.items() if ok)
+    return {
+        "enabled": body.enabled,
+        "changes_now": bool(now["full_tunnel"] if body.enabled else now["active"]),
+        "vpn": now["vpn"],
+        "vpn_networks": now["vpn_networks"],
+        "vpn_hosts": sum(1 for route in network.routes(config, inventory).values() if route.mode == "vpn"),
+        "reconnect": reconnect,
+        "behind": network.hosts_behind(config, inventory, reconnect),
+        "helper": now["helper"],
+        "helper_problem": now["helper_problem"],
+    }
+
+
+@router.put("/network/bypass")
+async def set_bypass(request: Request, body: BypassBody):
+    """Turn the bypass on or off: the helper takes the VPN's catch-all routes away or puts them
+    back, the setting is saved, and the connections that change interface are closed so they
+    reconnect at once rather than hang until a keepalive gives up."""
+    state = _state(request)
+    config = state.context.config
+    tool = vpn_bypass.tool()
+    moving = _bypass_moves(state, body.enabled)
+    note = ""
+    if body.enabled:
+        try:
+            answer = await tool.run("on")
+        except vpn_bypass.BypassError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        changed = bool(answer.get("removed"))
+        done = ", ".join(answer.get("removed") or [])
+        note = answer.get("note", "")  # the VPN is off, or already carries only its own networks
+    else:
+        answer, changed, done = {}, False, ""
+        if tool.state() == "installed":
+            try:
+                answer = await tool.run("off")
+                changed = bool(answer.get("restored"))
+                done = ", ".join(answer.get("restored") or [])
+                note = answer.get("note", "")
+            except vpn_bypass.BypassError as exc:
+                note = f"{exc}; reconnect the VPN to get the routes it sets back"
+        elif config.ssh.vpn_bypass:
+            note = "reconnect the VPN to get the routes it sets back"
+    if config.ssh.vpn_bypass != body.enabled:
+        config.ssh.vpn_bypass = body.enabled
+        _save(state)
+        state._fingerprints = state._fingerprint()
+        await state.record_state(f"VPN bypass turned {'on' if body.enabled else 'off'}", source="web")
+    state.bypass_watch.problem = None
+    reconnected = moving if changed else []
+    await state.reconnect(reconnected, "move between the VPN and the direct route")
+    state.context.audit.append(
+        "settings.network",
+        status="ok",
+        note=f"VPN bypass {'on' if body.enabled else 'off'}"
+        + (f": {'removed' if body.enabled else 'restored'} {done}" if done else "")
+        + (f"; {len(reconnected)} reconnected" if reconnected else "")
+        + (f"; {note}" if note else ""),
+    )
+    return {"ok": True, "network": _network_status(state), "reconnected": reconnected, "note": note}
 
 
 @router.put("/thresholds")

@@ -40,13 +40,30 @@ def _expand(value: str | None) -> Path | None:
     return Path(value).expanduser() if value else None
 
 
+#: How a host's connection leaves this machine: as the routing table decides (``system``), through
+#: the VPN interface (``vpn``), or through the physical one as if the VPN were off (``direct``).
+NETWORK_MODES = ("system", "vpn", "direct")
+
+
+def network_mode(value: Any, where: str) -> str | None:
+    """A network path as written in the config: one of NETWORK_MODES, or None when it is not set
+    here and is inherited."""
+    if value is None or value == "":
+        return None
+    text = str(value).strip().lower()
+    if text not in NETWORK_MODES:
+        raise ConfigError(f"{where}: network must be one of {', '.join(NETWORK_MODES)}, not {value!r}")
+    return text
+
+
 @dataclass(slots=True)
 class ProjectCfg:
     """A named grouping of environments, and the outermost thing sshfleet knows about.
 
     It exists in its own right, so one is created before the environments that belong to it, and
-    every environment belongs to exactly one. It carries one behaviour only: pausing it stops
-    monitoring of every host in it. Nothing about how a host is reached comes from here.
+    every environment belongs to exactly one. It carries two behaviours: pausing it stops
+    monitoring of every host in it, and its network path is what its environments inherit unless
+    they choose their own. Nothing else about how a host is reached comes from here.
     """
 
     name: str
@@ -54,6 +71,8 @@ class ProjectCfg:
     description: str = ""
     #: Monitoring stopped for every host of every environment in it, until it is resumed.
     paused: bool = False
+    #: The network path of its hosts (see NETWORK_MODES); None inherits the fleet-wide default.
+    network: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ProjectCfg:
@@ -64,6 +83,7 @@ class ProjectCfg:
             color=str(raw.get("color") or "gray"),
             description=str(raw.get("description") or ""),
             paused=bool(raw.get("paused")),
+            network=network_mode(raw.get("network"), f"project {raw['name']!r}"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -72,6 +92,8 @@ class ProjectCfg:
             out["description"] = self.description
         if self.paused:  # written only while it is set
             out["paused"] = True
+        if self.network is not None:  # written only once it is chosen
+            out["network"] = self.network
         return out
 
 
@@ -112,6 +134,8 @@ class EnvironmentCfg:
     id: str = ""
     #: Whether it is production, as the operator said; None until they have. See is_production.
     production: bool | None = None
+    #: The network path of its hosts (see NETWORK_MODES); None inherits its project's.
+    network: str | None = None
 
     def __post_init__(self) -> None:
         self.id = self.id or self.name
@@ -149,6 +173,7 @@ class EnvironmentCfg:
             paused=bool(raw.get("paused")),
             id=str(raw.get("id") or ""),
             production=production,
+            network=network_mode(raw.get("network"), f"environment {raw['name']!r}"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -172,6 +197,8 @@ class EnvironmentCfg:
             out["paused"] = True
         if self.production is not None:  # written once the operator has said
             out["production"] = self.production
+        if self.network is not None:  # written only once it is chosen
+            out["network"] = self.network
         return out
 
 
@@ -255,6 +282,10 @@ class HostOverride:
     #: Monitoring stopped: sshfleet makes no connection to this host (or through it) until it is
     #: resumed. True or None, so the file only carries it while it is set.
     paused: bool | None = None
+    #: The network path of this host's own connection (see NETWORK_MODES); None inherits its
+    #: environment's. Only a host sshfleet connects to first can have one: a host behind a jump
+    #: host goes the way its jump host goes.
+    network: str | None = None
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> HostOverride:
@@ -275,6 +306,7 @@ class HostOverride:
             connect_timeout_s=int(raw["connect_timeout_s"]) if raw.get("connect_timeout_s") is not None else None,
             log_sources=[dict(s) for s in (raw.get("log_sources") or []) if isinstance(s, dict) and s.get("path")],
             paused=True if raw.get("paused") else None,
+            network=network_mode(raw.get("network"), "network"),
         )
 
 
@@ -345,6 +377,15 @@ class SshCfg:
     strict_host_key_checking: str = "accept-new"
     compression: bool = True
     include_user_config: bool = False
+    #: The network path of every host that has none of its own, nor its environment or project.
+    network: str = "system"
+    #: Which interface is the VPN, and which leads out directly: ``auto`` finds them when a
+    #: connection is made. They describe this machine, so a bundle does not carry them.
+    vpn_interface: str = "auto"
+    direct_interface: str = "auto"
+    #: Let everything else on this machine leave directly while a full-tunnel VPN is up: its
+    #: catch-all routes are taken away by a root helper (vpn_bypass.py). Also this machine's own.
+    vpn_bypass: bool = False
 
 
 @dataclass(slots=True)

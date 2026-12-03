@@ -6,6 +6,24 @@ one is kept beside it.
 
 ## Unreleased
 
+### Added
+
+* A network path per host: `system` (as the routing table decides, the default), `vpn` or
+  `direct`, for a full-tunnel VPN that some servers need and others refuse. It is set on the
+  fleet, a project, an environment or a host, the nearest winning, from the Settings forms, a new
+  Network tab, or `sshfleet network set`. Only the first connection is pinned, by a small helper
+  that ties its socket to the interface; a host behind a jump host follows its jump host, and a
+  `ProxyCommand` or `ProxyJump` already in your SSH config is never overridden. A path that
+  cannot be used fails at once with the reason (`VPN off`, `NO_PATH`) and never falls back to
+  another. A change closes the open connections it affects, after listing them and asking. The
+  header shows whether the VPN is up, and `doctor` checks the interfaces, a VPN that is down, a
+  missing route and strict reverse-path filtering. Linux only.
+* Letting the rest of this machine bypass a full-tunnel VPN: a switch on the Network tab and
+  `sshfleet network bypass on|off`. The VPN's catch-all routes are taken away, so everything but
+  its own networks and the hosts set to `vpn` leaves directly, and the web server takes them away
+  again whenever the VPN reconnects. A root helper does the route change, installed once by
+  `sshfleet network bypass install` with a sudoers rule that allows only `on` and `off`.
+
 ### Changed
 
 * An environment's name is unique inside its project only, so two projects can each have a
@@ -22,6 +40,8 @@ one is kept beside it.
   `preprod` had it whether wanted or not. An environment registered before keeps being judged by
   its name, now also catching `prd` and `live`, until the answer is recorded. Production
   environments carry a `prod` mark in the sidebar, and `env list` has a production column.
+* The host form's choice of no jump host is called that ("No jump host") rather than "direct",
+  which now names a network path.
 
 ### Fixed
 

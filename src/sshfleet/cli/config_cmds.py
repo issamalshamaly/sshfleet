@@ -11,6 +11,7 @@ from typing import Annotated
 import typer
 from rich.syntax import Syntax
 
+from .. import network
 from ..bundle import (
     BundleError,
     ImportPlan,
@@ -37,6 +38,7 @@ from ..history import (
     tracked_files,
     with_content,
 )
+from .network_cmds import reconnect_after
 from .output import Exit, console, emit_json, fail, info, table, warn
 
 app = typer.Typer(
@@ -211,6 +213,7 @@ def restore(
             raise typer.Exit(Exit.USAGE)
 
     before = context.remember(f"before restoring {target.code}", source="restore")
+    paths_before = network.path_keys(context.config, context.inventory)
     written = apply_restore(plan, context.paths)
     context.config = config_loader.load(context.paths.config_file)
     after, _ = record_now(
@@ -220,11 +223,14 @@ def restore(
         source="restore",
         restored_from=target.id,
     )
+    moved = reconnect_after(paths_before)
     context.audit.append(
         "config.restore",
         target=target.id,
         status="ok",
-        note=f"cli; {len(written)} file(s) written" + (f"; undo by restoring {before.code}" if before else ""),
+        note=f"cli; {len(written)} file(s) written"
+        + (f"; {len(moved)} reconnected for a new network path" if moved else "")
+        + (f"; undo by restoring {before.code}" if before else ""),
     )
     if as_json:
         emit_json({"plan": plan.to_dict(), "written": written, "before": before.id if before else None, "after": after.id})
@@ -367,6 +373,7 @@ def import_cmd(
             fail("nothing was written")
             raise typer.Exit(Exit.USAGE)
     before = context.remember("before import", source="import")
+    paths_before = network.path_keys(context.config, context.inventory)
     try:
         written = apply_import(plan, context.paths)
     except BundleError as exc:
@@ -375,7 +382,13 @@ def import_cmd(
     context.config = config_loader.load(context.paths.config_file)
     origin = (bundle.get("manifest") or {}).get("created_on") or "a bundle"
     after, _ = record_now(context.config, context.paths, reason=f"imported from {origin}", source="import")
-    context.audit.append("config.import", target=origin, status="ok", note=f"cli; {plan.mode}; {len(written)} file(s) written")
+    moved = reconnect_after(paths_before)
+    context.audit.append(
+        "config.import",
+        target=origin,
+        status="ok",
+        note=f"cli; {plan.mode}; {len(written)} file(s) written" + (f"; {len(moved)} reconnected for a new network path" if moved else ""),
+    )
     if as_json:
         emit_json({"plan": plan.to_dict(), "written": written, "before": before.id if before else None, "after": after.id})
         return
