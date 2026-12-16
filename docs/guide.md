@@ -332,7 +332,9 @@ networks in it:
    It shows what it is about to install and the exact commands, asks, and then `sudo` asks for
    your password: a small helper owned by root, and a sudoers rule that lets you run it with `on`
    or `off` and nothing else ([SECURITY.md](../SECURITY.md#what-runs-as-root-on-this-machine)).
-   It ends with `installed` once sudo runs the helper without asking for a password.
+   It ends with `installed` once sudo runs the helper without asking for a password. Run it as
+   yourself, without `sudo` in front: it runs sudo itself, and the rule is for the user who runs
+   it. `--dry-run` shows the same and stops before installing anything.
 2. Turn on **Bypass the VPN** in *The rest of this machine* on the Network tab, or run
    `sshfleet network bypass on`. A window says what still goes through the VPN (its own networks,
    and the hosts set to go through it), what stops working (sites and servers that let only the

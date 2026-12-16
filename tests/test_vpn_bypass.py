@@ -425,3 +425,16 @@ def test_install_shows_exactly_what_it_would_run(configured):
     assert result.exit_code == 0, result.output
     text = " ".join(result.output.split())
     assert "NOPASSWD:" in text and f"{vpn_bypass.HELPER} on" in text and "visudo" in text
+
+
+@linux_only
+def test_install_refuses_to_run_as_root(configured, monkeypatch):
+    from sshfleet.cli import network_cmds
+    from sshfleet.cli.main import app
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(network_cmds.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(network_cmds.subprocess, "run", lambda command, **_: ran.append(command))
+    result = CliRunner().invoke(app, ["network", "bypass", "install", "--yes"])
+    assert result.exit_code == 2 and "without sudo" in " ".join(result.output.split())
+    assert "NOPASSWD:" not in result.output and ran == []

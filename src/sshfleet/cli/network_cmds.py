@@ -396,6 +396,10 @@ def bypass_install(
     if not sys.platform.startswith("linux"):
         fail(vpn_bypass.HELPER_PROBLEM["unsupported"])
         raise typer.Exit(Exit.FAILED)
+    if os.geteuid() == 0:
+        # Under sudo the rule would be written for root, and the bypass would still ask you for a password.
+        fail("run it as yourself, without sudo: it runs sudo itself, and the rule it installs is for the user who runs it")
+        raise typer.Exit(Exit.USAGE)
     problem = vpn_bypass.interpreter_problem()
     if problem:
         fail(problem)
