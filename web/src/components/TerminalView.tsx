@@ -10,6 +10,14 @@ import { ctrlByte, TerminalKeys } from "./TerminalKeys";
 /** Past this, a paste is worth a second look even on one line. */
 const BIG_PASTE_BYTES = 1024;
 
+/**
+ * Alt+←/→ as xterm 5 sent them: a word move, ESC b / ESC f on macOS and Ctrl+arrow elsewhere.
+ * xterm 6 sends ESC[1;3D and ESC[1;3C instead, which the shells on most servers leave unbound.
+ */
+const ALT_ARROW: Record<string, string> = navigator.platform.startsWith("Mac")
+  ? { ArrowLeft: "\x1bb", ArrowRight: "\x1bf" }
+  : { ArrowLeft: "\x1b[1;5D", ArrowRight: "\x1b[1;5C" };
+
 interface PendingPaste {
   text: string;
   lines: number;
@@ -87,6 +95,14 @@ export function TerminalView({ alias, action, container: containerName, onExit }
         black: "#0b0f14",
         brightBlack: "#5a6572",
       },
+    });
+    terminal.attachCustomKeyEventHandler((event) => {
+      const word = event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey ? ALT_ARROW[event.key] : undefined;
+      if (!word) return true;
+      // Not the browser's Alt+← "back": that would leave the page and close the shell.
+      event.preventDefault();
+      if (event.type === "keydown") terminal.input(word);
+      return false;
     });
     const fit = new FitAddon();
     terminal.loadAddon(fit);
