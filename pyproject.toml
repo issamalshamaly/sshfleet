@@ -61,6 +61,7 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 markers = [
     "live: talks to real servers; requires SSHFLEET_LIVE_ENV and is skipped otherwise",
