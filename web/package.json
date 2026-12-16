@@ -23,7 +23,7 @@
     "dayjs": "^1.11.23",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
-    "react-router-dom": "^7.18.4",
+    "react-router-dom": "^7.18.7",
     "@mantine/spotlight": "^8.3.18"
   },
   "devDependencies": {
